@@ -15,6 +15,8 @@ import {
   Gauge,
   LayoutDashboard,
   Menu,
+  Mic,
+  MicOff,
   MessageSquareText,
   Network,
   PanelLeftClose,
@@ -23,14 +25,29 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Square,
   Sparkles,
   TestTube2,
   Trash2,
   UserRound,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react'
-import { NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { fetchHealth, sendChat, type ChatMessage, type HealthResponse } from './api'
+import { NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import {
+  createConversation,
+  deleteConversation,
+  fetchConversationMessages,
+  fetchConversations,
+  fetchHealth,
+  synthesizeSpeech,
+  streamChat,
+  transcribeAudio,
+  type ChatMessage,
+  type Conversation,
+  type HealthResponse,
+} from './api'
 import './App.css'
 
 const navigation = [
@@ -82,7 +99,6 @@ function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [health, setHealth] = useState<HealthResponse | null>(null)
   const [healthError, setHealthError] = useState(false)
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
 
   useEffect(() => {
     let active = true
@@ -157,7 +173,11 @@ function App() {
             />
             <Route
               path="/chat"
-              element={<ChatPage messages={chatMessages} setMessages={setChatMessages} />}
+              element={<ChatPage />}
+            />
+            <Route
+              path="/chat/:conversationId"
+              element={<ChatPage />}
             />
             <Route path="*" element={<ModulePage />} />
           </Routes>
@@ -175,18 +195,109 @@ function App() {
   )
 }
 
-function ChatPage({
-  messages,
-  setMessages,
-}: {
-  messages: ChatMessage[]
-  setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>
-}) {
+function ChatPage() {
+  const { conversationId: routeConversationId } = useParams<{ conversationId: string }>()
+  const navigate = useNavigate()
+  const [conversations, setConversations] = useState<Conversation[]>([])
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(
+    routeConversationId ?? null,
+  )
+  const [messages, setMessages] = useState<ChatMessage[]>([])
   const [draft, setDraft] = useState('')
   const [isSending, setIsSending] = useState(false)
+  const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [voiceEnabled, setVoiceEnabled] = useState(false)
+  const [voiceMuted, setVoiceMuted] = useState(false)
+  const [isRecording, setIsRecording] = useState(false)
+  const [isSpeaking, setIsSpeaking] = useState(false)
+  const abortControllerRef = useRef<AbortController | null>(null)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const audioChunksRef = useRef<Blob[]>([])
+  const speechQueueRef = useRef<string[]>([])
+  const speechBufferRef = useRef('')
+  const speechProcessingRef = useRef(false)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  useEffect(() => {
+    let active = true
+    fetchConversations()
+      .then((storedConversations) => {
+        if (!active) {
+          return
+        }
+
+        setConversations(storedConversations)
+        const storedConversationId = localStorage.getItem('jarvis.activeConversationId')
+        const requestedConversationId = routeConversationId ?? storedConversationId
+        const requestedConversation = storedConversations.find(
+          ({ id }) => id === requestedConversationId,
+        )
+
+        if (requestedConversation) {
+          setSelectedConversationId(requestedConversation.id)
+          localStorage.setItem('jarvis.activeConversationId', requestedConversation.id)
+          if (!routeConversationId) {
+            navigate(`/chat/${requestedConversation.id}`, { replace: true })
+          }
+          return
+        }
+
+        if (routeConversationId) {
+          navigate('/chat', { replace: true })
+        }
+        localStorage.removeItem('jarvis.activeConversationId')
+        setSelectedConversationId(null)
+        setMessages([])
+      })
+      .catch((requestError) => {
+        if (active) {
+          setError(getErrorMessage(requestError))
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setIsLoading(false)
+        }
+      })
+
+    return () => {
+      active = false
+    }
+  }, [navigate, routeConversationId])
+
+  useEffect(() => {
+    if (!selectedConversationId) {
+      return
+    }
+
+    let active = true
+    fetchConversationMessages(selectedConversationId)
+      .then((storedMessages) => {
+        if (active) {
+          setMessages(storedMessages.map(toChatMessage))
+        }
+      })
+      .catch((requestError) => {
+        if (active) {
+          localStorage.removeItem('jarvis.activeConversationId')
+          setError(getErrorMessage(requestError))
+          setSelectedConversationId(null)
+          navigate('/chat', { replace: true })
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setIsLoading(false)
+        }
+      })
+
+    return () => {
+      active = false
+    }
+  }, [navigate, selectedConversationId])
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -196,11 +307,27 @@ function ChatPage({
     textareaRef.current?.focus()
   }, [])
 
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const content = draft.trim()
-
+  async function sendMessage(content: string) {
     if (!content || isSending) {
+      return
+    }
+
+    let conversationId = selectedConversationId
+    try {
+      if (!conversationId) {
+        const conversation = await createConversation(createConversationTitle(content))
+        conversationId = conversation.id
+        setConversations([conversation, ...conversations])
+        setSelectedConversationId(conversation.id)
+        localStorage.setItem('jarvis.activeConversationId', conversation.id)
+        navigate(`/chat/${conversation.id}`, { replace: true })
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+      return
+    }
+    if (!conversationId) {
+      setError('A conversation could not be selected.')
       return
     }
 
@@ -216,20 +343,153 @@ function ChatPage({
     setIsSending(true)
 
     try {
-      const response = await sendChat(content, nextMessages)
-      setMessages((current) => [
-        ...current,
-        { role: 'assistant', content: response.reply, timestamp: new Date().toISOString() },
-      ])
+      const assistantMessage: ChatMessage = {
+        role: 'assistant',
+        content: '',
+        timestamp: new Date().toISOString(),
+      }
+      const controller = new AbortController()
+      abortControllerRef.current = controller
+      let completed = false
+      await streamChat(
+        conversationId,
+        content,
+        nextMessages,
+        controller.signal,
+        (event) => {
+          if (event.type === 'token') {
+            assistantMessage.content += event.content
+            setMessages([...nextMessages, { ...assistantMessage }])
+            if (voiceEnabled && !voiceMuted) {
+              enqueueSpeech(event.content)
+            }
+          } else if (event.type === 'done') {
+            completed = true
+            flushSpeechBuffer()
+          }
+        },
+      )
+      if (!completed) {
+        throw new Error('The streaming response ended unexpectedly.')
+      }
+      setConversations(await fetchConversations())
     } catch (requestError) {
+      setMessages(messages)
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : 'JARVIS could not complete the request.',
+        abortControllerRef.current?.signal.aborted
+          ? 'Generation stopped. Nothing was saved.'
+          : getErrorMessage(requestError),
       )
     } finally {
+      abortControllerRef.current = null
       setIsSending(false)
       textareaRef.current?.focus()
+    }
+  }
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    await sendMessage(draft.trim())
+  }
+
+  function enqueueSpeech(content: string) {
+    speechBufferRef.current += content
+    const chunks = speechBufferRef.current.split(/(?<=[.!?])\s+|\n+/)
+    speechBufferRef.current = chunks.pop() ?? ''
+    for (const chunk of chunks) {
+      if (chunk.trim()) {
+        speechQueueRef.current.push(chunk.trim())
+      }
+    }
+    void processSpeechQueue()
+  }
+
+  function flushSpeechBuffer() {
+    if (speechBufferRef.current.trim()) {
+      speechQueueRef.current.push(speechBufferRef.current.trim())
+      speechBufferRef.current = ''
+      void processSpeechQueue()
+    }
+  }
+
+  async function processSpeechQueue() {
+    if (speechProcessingRef.current || voiceMuted || !voiceEnabled) {
+      return
+    }
+    speechProcessingRef.current = true
+    setIsSpeaking(true)
+    try {
+      while (speechQueueRef.current.length > 0 && voiceEnabled && !voiceMuted) {
+        const text = speechQueueRef.current.shift()
+        if (!text) {
+          continue
+        }
+        const audioBlob = await synthesizeSpeech(text)
+        const audioUrl = URL.createObjectURL(audioBlob)
+        const audio = new Audio(audioUrl)
+        audio.volume = voiceMuted ? 0 : 1
+        audioRef.current = audio
+        await new Promise<void>((resolve, reject) => {
+          audio.onended = () => resolve()
+          audio.onerror = () => reject(new Error('JARVIS audio playback failed.'))
+          void audio.play().catch(reject)
+        })
+        URL.revokeObjectURL(audioUrl)
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    } finally {
+      audioRef.current = null
+      speechProcessingRef.current = false
+      setIsSpeaking(false)
+    }
+  }
+
+  function stopSpeaking() {
+    speechQueueRef.current = []
+    speechBufferRef.current = ''
+    audioRef.current?.pause()
+    audioRef.current = null
+    setIsSpeaking(false)
+  }
+
+  async function toggleRecording() {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop()
+      return
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setError('This browser does not support local microphone recording.')
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const recorder = new MediaRecorder(stream)
+      audioChunksRef.current = []
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          audioChunksRef.current.push(event.data)
+        }
+      }
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop())
+        setIsRecording(false)
+        try {
+          const transcript = await transcribeAudio(
+            new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' }),
+          )
+          setDraft(transcript.text)
+          await sendMessage(transcript.text)
+        } catch (requestError) {
+          setError(getErrorMessage(requestError))
+        }
+      }
+      recorder.start()
+      mediaRecorderRef.current = recorder
+      setIsRecording(true)
+      setError(null)
+    } catch {
+      setError('Microphone permission was denied or no microphone is available.')
     }
   }
 
@@ -244,10 +504,55 @@ function ChatPage({
     if (isSending) {
       return
     }
+    setSelectedConversationId(null)
     setMessages([])
+    localStorage.removeItem('jarvis.activeConversationId')
+    navigate('/chat')
     setError(null)
     setDraft('')
     textareaRef.current?.focus()
+  }
+
+  function stopGeneration() {
+    abortControllerRef.current?.abort()
+  }
+
+  async function selectConversation(conversationId: string) {
+    if (isSending || conversationId === selectedConversationId) {
+      return
+    }
+    setIsLoading(true)
+    setError(null)
+    try {
+      const storedMessages = await fetchConversationMessages(conversationId)
+      setSelectedConversationId(conversationId)
+      setMessages(storedMessages.map(toChatMessage))
+      localStorage.setItem('jarvis.activeConversationId', conversationId)
+      navigate(`/chat/${conversationId}`)
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  async function handleDeleteConversation(conversationId: string) {
+    if (isSending) {
+      return
+    }
+    try {
+      await deleteConversation(conversationId)
+      const remaining = conversations.filter(({ id }) => id !== conversationId)
+      setConversations(remaining)
+      if (conversationId === selectedConversationId) {
+        setSelectedConversationId(null)
+        setMessages([])
+        localStorage.removeItem('jarvis.activeConversationId')
+        navigate('/chat', { replace: true })
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    }
   }
 
   return (
@@ -258,18 +563,22 @@ function ChatPage({
           <h1>JARVIS Chat</h1>
           <p>Ask questions, think through problems, and work with your local AI assistant.</p>
         </div>
-        <button
-          className="secondary-button"
-          type="button"
-          disabled={messages.length === 0 || isSending}
-          onClick={clearConversation}
-        >
-          <Trash2 size={15} />
-          Clear conversation
+        <button className="secondary-button" type="button" disabled={isSending} onClick={clearConversation}>
+          <Trash2 size={15} /> New chat
         </button>
       </section>
 
-      <section className="chat-shell panel">
+      <section className="chat-layout">
+        <ConversationSidebar
+          conversations={conversations}
+          selectedConversationId={selectedConversationId}
+          isLoading={isLoading}
+          isSending={isSending}
+          onNewChat={clearConversation}
+          onSelect={selectConversation}
+          onDelete={handleDeleteConversation}
+        />
+        <div className="chat-shell panel">
         <div className="chat-toolbar">
           <div className="chat-identity">
             <span className="chat-avatar"><Sparkles size={16} /></span>
@@ -282,7 +591,9 @@ function ChatPage({
         </div>
 
         <div className="message-list" aria-live="polite">
-          {messages.length === 0 ? (
+          {isLoading ? (
+            <div className="chat-loading">Loading conversations...</div>
+          ) : messages.length === 0 ? (
             <ChatWelcome onSuggestion={(suggestion) => setDraft(suggestion)} />
           ) : (
             messages.map((message, index) => (
@@ -299,6 +610,49 @@ function ChatPage({
           <div ref={messagesEndRef} />
         </div>
 
+        <div className="voice-controls" aria-label="Voice controls">
+          <button
+            className={`voice-button ${isRecording ? 'active' : ''}`}
+            type="button"
+            onClick={() => void toggleRecording()}
+            disabled={isSending}
+            aria-label={isRecording ? 'Stop recording' : 'Start recording'}
+          >
+            {isRecording ? <MicOff size={15} /> : <Mic size={15} />}
+            {isRecording ? 'Stop recording' : 'Speak'}
+          </button>
+          <button
+            className={`voice-button ${voiceEnabled ? 'active' : ''}`}
+            type="button"
+            onClick={() => {
+              setVoiceEnabled((enabled) => !enabled)
+              if (voiceEnabled) stopSpeaking()
+            }}
+            aria-pressed={voiceEnabled}
+          >
+            {voiceEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            Voice {voiceEnabled ? 'on' : 'off'}
+          </button>
+          {voiceEnabled && (
+            <button
+              className="voice-button"
+              type="button"
+              onClick={() => {
+                setVoiceMuted((muted) => !muted)
+                if (!voiceMuted) stopSpeaking()
+              }}
+              aria-pressed={voiceMuted}
+            >
+              {voiceMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+              {voiceMuted ? 'Unmute' : 'Mute'}
+            </button>
+          )}
+          {isSpeaking && (
+            <button className="voice-button" type="button" onClick={stopSpeaking}>
+              Stop speaking
+            </button>
+          )}
+        </div>
         <form className="chat-composer" onSubmit={handleSubmit}>
           <textarea
             ref={textareaRef}
@@ -313,18 +667,85 @@ function ChatPage({
           <div className="composer-footer">
             <span>Enter to send · Shift + Enter for a new line</span>
             <button
-              className="send-button"
-              type="submit"
-              disabled={!draft.trim() || isSending}
-              aria-label="Send message"
+              className={`send-button ${isSending ? 'stop-button' : ''}`}
+              type={isSending ? 'button' : 'submit'}
+              disabled={!isSending && !draft.trim()}
+              onClick={isSending ? stopGeneration : undefined}
+              aria-label={isSending ? 'Stop generation' : 'Send message'}
             >
-              <Send size={17} />
+              {isSending ? <Square size={16} /> : <Send size={17} />}
             </button>
           </div>
         </form>
+        </div>
       </section>
     </div>
   )
+}
+
+function ConversationSidebar({
+  conversations,
+  selectedConversationId,
+  isLoading,
+  isSending,
+  onNewChat,
+  onSelect,
+  onDelete,
+}: {
+  conversations: Conversation[]
+  selectedConversationId: string | null
+  isLoading: boolean
+  isSending: boolean
+  onNewChat: () => void
+  onSelect: (id: string) => void
+  onDelete: (id: string) => void
+}) {
+  return (
+    <aside className="conversation-sidebar">
+      <div className="conversation-sidebar-header">
+        <strong>Conversations</strong>
+        <button className="new-chat-icon" type="button" onClick={onNewChat} disabled={isSending} aria-label="New chat">
+          <MessageSquareText size={15} />
+        </button>
+      </div>
+      {isLoading ? (
+        <span className="conversation-empty">Loading...</span>
+      ) : conversations.length === 0 ? (
+        <span className="conversation-empty">No saved conversations yet.</span>
+      ) : (
+        <div className="conversation-list">
+          {conversations.map((conversation) => (
+            <div className={`conversation-item ${conversation.id === selectedConversationId ? 'selected' : ''}`} key={conversation.id}>
+              <button type="button" onClick={() => onSelect(conversation.id)} disabled={isSending}>
+                <strong>{conversation.title}</strong>
+                <small>{formatConversationDate(conversation.updated_at)}</small>
+              </button>
+              <button type="button" className="delete-conversation" onClick={() => onDelete(conversation.id)} disabled={isSending} aria-label={`Delete ${conversation.title}`}>
+                <Trash2 size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </aside>
+  )
+}
+
+function toChatMessage(message: { role: ChatMessage['role']; content: string; created_at: string }): ChatMessage {
+  return { role: message.role, content: message.content, timestamp: message.created_at }
+}
+
+function createConversationTitle(content: string) {
+  const normalized = content.replace(/\s+/g, ' ').trim()
+  return normalized.length > 48 ? `${normalized.slice(0, 48).trim()}...` : normalized
+}
+
+function formatConversationDate(timestamp: string) {
+  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(timestamp))
+}
+
+function getErrorMessage(error: unknown) {
+  return error instanceof Error ? error.message : 'JARVIS could not complete the request.'
 }
 
 function ChatWelcome({ onSuggestion }: { onSuggestion: (value: string) => void }) {
