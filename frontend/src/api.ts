@@ -42,7 +42,26 @@ export type TranscriptionResponse = {
   model: string
 }
 
+export type MemoryCategory = 'fact' | 'preference' | 'goal' | 'project' | 'note'
+
+export type MemoryRecord = {
+  id: string
+  category: MemoryCategory
+  memory_key: string
+  value: string
+  source_conversation_id: string | null
+  source_message_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type MemoryWrite = Pick<MemoryRecord, 'category' | 'memory_key' | 'value'>
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8081'
+
+export function logVoiceTiming(label: string, durationMs: number) {
+  console.info(`[JARVIS timing] ${label}: ${durationMs.toFixed(1)} ms`)
+}
 
 export async function fetchHealth(): Promise<HealthResponse> {
   const response = await fetch(`${API_BASE_URL}/api/health`)
@@ -164,11 +183,16 @@ export async function streamChat(
 
 }
 
-export async function transcribeAudio(audio: Blob): Promise<TranscriptionResponse> {
+export async function transcribeAudio(
+  audio: Blob,
+  signal?: AbortSignal,
+): Promise<TranscriptionResponse> {
+  const startedAt = performance.now()
   const response = await fetch(`${API_BASE_URL}/api/voice/transcribe`, {
     method: 'POST',
     headers: { 'Content-Type': audio.type || 'audio/webm' },
     body: audio,
+    signal,
   })
   const payload = (await response.json().catch(() => null)) as
     | TranscriptionResponse
@@ -185,14 +209,40 @@ export async function transcribeAudio(audio: Blob): Promise<TranscriptionRespons
   if (!payload || !('text' in payload) || typeof payload.text !== 'string') {
     throw new Error('The backend returned an unexpected transcription response.')
   }
+  logVoiceTiming('transcription started -> completed (browser)', performance.now() - startedAt)
   return payload as TranscriptionResponse
 }
 
-export async function synthesizeSpeech(text: string): Promise<Blob> {
+export async function warmVoice(): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/voice/warmup`, { method: 'POST' })
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as { detail?: string } | null
+    throw new Error(payload?.detail ?? `Voice initialization failed with status ${response.status}`)
+  }
+}
+
+export async function warmTranscription(): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/voice/warmup/transcription`, {
+    method: 'POST',
+  })
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as { detail?: string } | null
+    throw new Error(
+      payload?.detail ?? `Transcription initialization failed with status ${response.status}`,
+    )
+  }
+}
+
+export async function synthesizeSpeech(
+  text: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const startedAt = performance.now()
   const response = await fetch(`${API_BASE_URL}/api/voice/synthesize`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text }),
+    signal,
   })
   if (!response.ok) {
     const payload = (await response.json().catch(() => null)) as { detail?: string } | null
@@ -200,7 +250,9 @@ export async function synthesizeSpeech(text: string): Promise<Blob> {
       payload?.detail ?? `Speech synthesis failed with status ${response.status}`,
     )
   }
-  return response.blob()
+  const audio = await response.blob()
+  logVoiceTiming('TTS request started -> audio ready (browser)', performance.now() - startedAt)
+  return audio
 }
 
 async function requestJson<T>(path: string, options?: RequestInit): Promise<T> {
@@ -268,5 +320,40 @@ export async function deleteConversation(conversationId: string): Promise<void> 
     throw new Error(
       payload?.detail ?? `Delete failed with status ${response.status}`,
     )
+  }
+}
+
+export async function fetchMemories(): Promise<MemoryRecord[]> {
+  return requestJson<MemoryRecord[]>('/api/memories')
+}
+
+export async function saveMemory(memory: MemoryWrite): Promise<MemoryRecord> {
+  return requestJson<MemoryRecord>('/api/memories', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(memory),
+  })
+}
+
+export async function updateMemory(
+  memoryId: string,
+  memory: MemoryWrite,
+): Promise<MemoryRecord> {
+  return requestJson<MemoryRecord>(`/api/memories/${memoryId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(memory),
+  })
+}
+
+export async function deleteMemory(memoryId: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/memories/${memoryId}`, {
+    method: 'DELETE',
+  })
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as
+      | { detail?: string }
+      | null
+    throw new Error(payload?.detail ?? `Memory deletion failed with status ${response.status}`)
   }
 }

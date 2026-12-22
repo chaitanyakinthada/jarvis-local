@@ -21,6 +21,7 @@ import {
   Network,
   PanelLeftClose,
   PanelLeftOpen,
+  Save,
   Search,
   Send,
   Settings,
@@ -38,15 +39,24 @@ import { NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'rea
 import {
   createConversation,
   deleteConversation,
+  deleteMemory,
   fetchConversationMessages,
   fetchConversations,
   fetchHealth,
+  fetchMemories,
+  logVoiceTiming,
   synthesizeSpeech,
   streamChat,
   transcribeAudio,
+  saveMemory,
+  updateMemory,
+  warmTranscription,
+  warmVoice,
   type ChatMessage,
   type Conversation,
   type HealthResponse,
+  type MemoryCategory,
+  type MemoryRecord,
 } from './api'
 import './App.css'
 
@@ -93,6 +103,17 @@ const capabilityCards = [
     accent: 'teal',
   },
 ]
+
+type QueuedSpeech = {
+  text: string
+  completedAt: number
+  isFirstSentence: boolean
+}
+
+type ReadySpeech = {
+  buffer: AudioBuffer
+  readyAt: number
+}
 
 function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true)
@@ -179,6 +200,10 @@ function App() {
               path="/chat/:conversationId"
               element={<ChatPage />}
             />
+            <Route
+              path="/memory"
+              element={<MemoryPage />}
+            />
             <Route path="*" element={<ModulePage />} />
           </Routes>
         </div>
@@ -210,16 +235,46 @@ function ChatPage() {
   const [voiceEnabled, setVoiceEnabled] = useState(false)
   const [voiceMuted, setVoiceMuted] = useState(false)
   const [isRecording, setIsRecording] = useState(false)
+  const [isTranscribing, setIsTranscribing] = useState(false)
+  const [isVoiceInitializing, setIsVoiceInitializing] = useState(false)
   const [isSpeaking, setIsSpeaking] = useState(false)
+  const [isPreparingSpeech, setIsPreparingSpeech] = useState(false)
   const abortControllerRef = useRef<AbortController | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
-  const speechQueueRef = useRef<string[]>([])
+  const recordingStoppedAtRef = useRef(0)
+  const speechQueueRef = useRef<QueuedSpeech[]>([])
+  const readySpeechQueueRef = useRef<ReadySpeech[]>([])
   const speechBufferRef = useRef('')
   const speechProcessingRef = useRef(false)
-  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const playbackProcessingRef = useRef(false)
+  const speechGenerationRef = useRef(0)
+  const voiceAbortControllerRef = useRef<AbortController | null>(null)
+  const audioContextRef = useRef<AudioContext | null>(null)
+  const gainNodeRef = useRef<GainNode | null>(null)
+  const currentSourceRef = useRef<AudioBufferSourceNode | null>(null)
+  const voiceEnabledRef = useRef(false)
+  const voiceMutedRef = useRef(false)
+  const firstSentenceQueuedRef = useRef(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const voiceStatus = isRecording
+    ? 'Listening...'
+    : isTranscribing
+      ? 'Transcribing...'
+      : isVoiceInitializing
+        ? 'Initializing voice...'
+      : isSpeaking
+        ? 'Speaking...'
+        : isPreparingSpeech
+          ? 'Preparing speech...'
+          : isSending
+            ? 'Thinking...'
+            : voiceEnabled
+              ? voiceMuted
+                ? 'Voice muted'
+                : 'Voice ready'
+              : 'Voice disabled'
 
   useEffect(() => {
     let active = true
@@ -307,6 +362,13 @@ function ChatPage() {
     textareaRef.current?.focus()
   }, [])
 
+  useEffect(() => () => {
+    speechGenerationRef.current += 1
+    voiceAbortControllerRef.current?.abort()
+    currentSourceRef.current?.stop()
+    void audioContextRef.current?.close()
+  }, [])
+
   async function sendMessage(content: string) {
     if (!content || isSending) {
       return
@@ -351,6 +413,9 @@ function ChatPage() {
       const controller = new AbortController()
       abortControllerRef.current = controller
       let completed = false
+      let firstTokenAt: number | null = null
+      firstSentenceQueuedRef.current = false
+      const chatStartedAt = performance.now()
       await streamChat(
         conversationId,
         content,
@@ -358,9 +423,13 @@ function ChatPage() {
         controller.signal,
         (event) => {
           if (event.type === 'token') {
+            if (firstTokenAt === null) {
+              firstTokenAt = performance.now()
+              logVoiceTiming('chat request started -> first response token', firstTokenAt - chatStartedAt)
+            }
             assistantMessage.content += event.content
             setMessages([...nextMessages, { ...assistantMessage }])
-            if (voiceEnabled && !voiceMuted) {
+            if (voiceEnabledRef.current && !voiceMutedRef.current) {
               enqueueSpeech(event.content)
             }
           } else if (event.type === 'done') {
@@ -392,13 +461,30 @@ function ChatPage() {
     await sendMessage(draft.trim())
   }
 
+  function getAudioContext() {
+    if (!audioContextRef.current) {
+      const context = new AudioContext()
+      const gain = context.createGain()
+      gain.gain.value = voiceMutedRef.current ? 0 : 1
+      gain.connect(context.destination)
+      audioContextRef.current = context
+      gainNodeRef.current = gain
+    }
+    return audioContextRef.current
+  }
+
   function enqueueSpeech(content: string) {
     speechBufferRef.current += content
     const chunks = speechBufferRef.current.split(/(?<=[.!?])\s+|\n+/)
     speechBufferRef.current = chunks.pop() ?? ''
     for (const chunk of chunks) {
       if (chunk.trim()) {
-        speechQueueRef.current.push(chunk.trim())
+        speechQueueRef.current.push({
+          text: chunk.trim(),
+          completedAt: performance.now(),
+          isFirstSentence: !firstSentenceQueuedRef.current,
+        })
+        firstSentenceQueuedRef.current = true
       }
     }
     void processSpeechQueue()
@@ -406,51 +492,187 @@ function ChatPage() {
 
   function flushSpeechBuffer() {
     if (speechBufferRef.current.trim()) {
-      speechQueueRef.current.push(speechBufferRef.current.trim())
+      speechQueueRef.current.push({
+        text: speechBufferRef.current.trim(),
+        completedAt: performance.now(),
+        isFirstSentence: !firstSentenceQueuedRef.current,
+      })
+      firstSentenceQueuedRef.current = true
       speechBufferRef.current = ''
       void processSpeechQueue()
     }
   }
 
   async function processSpeechQueue() {
-    if (speechProcessingRef.current || voiceMuted || !voiceEnabled) {
+    if (speechProcessingRef.current || voiceMutedRef.current || !voiceEnabledRef.current) {
       return
     }
     speechProcessingRef.current = true
-    setIsSpeaking(true)
+    const generation = speechGenerationRef.current
+    setIsPreparingSpeech(true)
     try {
-      while (speechQueueRef.current.length > 0 && voiceEnabled && !voiceMuted) {
-        const text = speechQueueRef.current.shift()
-        if (!text) {
-          continue
+      while (
+        generation === speechGenerationRef.current &&
+        speechQueueRef.current.length > 0 &&
+        voiceEnabledRef.current &&
+        !voiceMutedRef.current
+      ) {
+        const speech = speechQueueRef.current.shift()
+        if (!speech) continue
+
+        const requestStartedAt = performance.now()
+        if (speech.isFirstSentence) {
+          logVoiceTiming(
+            'first complete sentence -> TTS request started',
+            requestStartedAt - speech.completedAt,
+          )
         }
-        const audioBlob = await synthesizeSpeech(text)
-        const audioUrl = URL.createObjectURL(audioBlob)
-        const audio = new Audio(audioUrl)
-        audio.volume = voiceMuted ? 0 : 1
-        audioRef.current = audio
-        await new Promise<void>((resolve, reject) => {
-          audio.onended = () => resolve()
-          audio.onerror = () => reject(new Error('JARVIS audio playback failed.'))
-          void audio.play().catch(reject)
-        })
-        URL.revokeObjectURL(audioUrl)
+        const controller = new AbortController()
+        voiceAbortControllerRef.current = controller
+        try {
+          const audioBlob = await synthesizeSpeech(speech.text, controller.signal)
+          if (generation !== speechGenerationRef.current) return
+          const audioContext = getAudioContext()
+          const audioBuffer = await audioContext.decodeAudioData(await audioBlob.arrayBuffer())
+          if (generation !== speechGenerationRef.current) return
+          readySpeechQueueRef.current.push({ buffer: audioBuffer, readyAt: performance.now() })
+          void playNextSpeech()
+        } catch (requestError) {
+          if (generation !== speechGenerationRef.current) return
+          if (!(requestError instanceof DOMException && requestError.name === 'AbortError')) {
+            setError(`Voice playback failed: ${getErrorMessage(requestError)} Text response is still available.`)
+          }
+        } finally {
+          if (voiceAbortControllerRef.current === controller) {
+            voiceAbortControllerRef.current = null
+          }
+        }
       }
-    } catch (requestError) {
-      setError(getErrorMessage(requestError))
     } finally {
-      audioRef.current = null
       speechProcessingRef.current = false
+      if (generation === speechGenerationRef.current) {
+        setIsPreparingSpeech(false)
+      }
+      if (
+        speechQueueRef.current.length > 0 &&
+        voiceEnabledRef.current &&
+        !voiceMutedRef.current
+      ) {
+        void processSpeechQueue()
+      }
+    }
+  }
+
+  async function playNextSpeech() {
+    if (
+      playbackProcessingRef.current ||
+      voiceMutedRef.current ||
+      !voiceEnabledRef.current ||
+      readySpeechQueueRef.current.length === 0
+    ) {
+      return
+    }
+    playbackProcessingRef.current = true
+    const generation = speechGenerationRef.current
+    const speech = readySpeechQueueRef.current.shift()
+    const audioContext = audioContextRef.current
+    const gainNode = gainNodeRef.current
+    if (!speech || !audioContext || !gainNode) {
+      playbackProcessingRef.current = false
+      return
+    }
+
+    try {
+      if (audioContext.state !== 'running') {
+        await audioContext.resume()
+      }
+      if (generation !== speechGenerationRef.current) {
+        return
+      }
+      if (voiceMutedRef.current || !voiceEnabledRef.current) {
+        readySpeechQueueRef.current.unshift(speech)
+        playbackProcessingRef.current = false
+        return
+      }
+      const source = audioContext.createBufferSource()
+      source.buffer = speech.buffer
+      source.connect(gainNode)
+      source.onended = () => {
+        source.disconnect()
+        if (currentSourceRef.current === source) {
+          currentSourceRef.current = null
+          setIsSpeaking(false)
+          playbackProcessingRef.current = false
+          void playNextSpeech()
+        }
+      }
+      currentSourceRef.current = source
+      source.start()
+      setIsSpeaking(true)
+      logVoiceTiming('audio ready -> playback started', performance.now() - speech.readyAt)
+    } catch (requestError) {
+      playbackProcessingRef.current = false
       setIsSpeaking(false)
+      setError(`Audio playback could not start: ${getErrorMessage(requestError)}`)
+      void playNextSpeech()
     }
   }
 
   function stopSpeaking() {
+    speechGenerationRef.current += 1
+    voiceAbortControllerRef.current?.abort()
+    voiceAbortControllerRef.current = null
     speechQueueRef.current = []
+    readySpeechQueueRef.current = []
     speechBufferRef.current = ''
-    audioRef.current?.pause()
-    audioRef.current = null
+    try {
+      currentSourceRef.current?.stop()
+      currentSourceRef.current?.disconnect()
+    } catch {
+      // The source may have ended between the stop click and this call.
+    }
+    currentSourceRef.current = null
+    playbackProcessingRef.current = false
     setIsSpeaking(false)
+    setIsPreparingSpeech(false)
+  }
+
+  async function toggleVoice() {
+    if (voiceEnabledRef.current) {
+      voiceEnabledRef.current = false
+      setVoiceEnabled(false)
+      stopSpeaking()
+      return
+    }
+
+    voiceEnabledRef.current = true
+    setVoiceEnabled(true)
+    setIsVoiceInitializing(true)
+    try {
+      await getAudioContext().resume()
+      await warmVoice()
+    } catch (requestError) {
+      setError(`Voice initialization failed: ${getErrorMessage(requestError)}`)
+    } finally {
+      setIsVoiceInitializing(false)
+    }
+  }
+
+  function toggleMute() {
+    const muted = !voiceMutedRef.current
+    voiceMutedRef.current = muted
+    setVoiceMuted(muted)
+    if (gainNodeRef.current && audioContextRef.current) {
+      gainNodeRef.current.gain.setTargetAtTime(
+        muted ? 0 : 1,
+        audioContextRef.current.currentTime,
+        0.015,
+      )
+    }
+    if (!muted) {
+      void playNextSpeech()
+      void processSpeechQueue()
+    }
   }
 
   async function toggleRecording() {
@@ -464,6 +686,9 @@ function ChatPage() {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      void warmTranscription().catch((requestError) => {
+        setError(`Transcription initialization failed: ${getErrorMessage(requestError)}`)
+      })
       const recorder = new MediaRecorder(stream)
       audioChunksRef.current = []
       recorder.ondataavailable = (event) => {
@@ -472,15 +697,29 @@ function ChatPage() {
         }
       }
       recorder.onstop = async () => {
+        const recordingStoppedAt = performance.now()
+        recordingStoppedAtRef.current = recordingStoppedAt
         stream.getTracks().forEach((track) => track.stop())
         setIsRecording(false)
+        setIsTranscribing(true)
+        const transcriptionStartedAt = performance.now()
+        logVoiceTiming(
+          'recording stopped -> transcription started',
+          transcriptionStartedAt - recordingStoppedAtRef.current,
+        )
         try {
           const transcript = await transcribeAudio(
             new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' }),
           )
+          logVoiceTiming(
+            'transcription started -> transcript received',
+            performance.now() - transcriptionStartedAt,
+          )
+          setIsTranscribing(false)
           setDraft(transcript.text)
           await sendMessage(transcript.text)
         } catch (requestError) {
+          setIsTranscribing(false)
           setError(getErrorMessage(requestError))
         }
       }
@@ -488,8 +727,15 @@ function ChatPage() {
       mediaRecorderRef.current = recorder
       setIsRecording(true)
       setError(null)
-    } catch {
-      setError('Microphone permission was denied or no microphone is available.')
+    } catch (requestError) {
+      const name = requestError instanceof DOMException ? requestError.name : ''
+      setError(
+        name === 'NotAllowedError'
+          ? 'Microphone permission was denied. Allow microphone access and try again.'
+          : name === 'NotFoundError'
+            ? 'No microphone is available. Connect a microphone and try again.'
+            : `Microphone could not start: ${getErrorMessage(requestError)}`,
+      )
     }
   }
 
@@ -615,7 +861,7 @@ function ChatPage() {
             className={`voice-button ${isRecording ? 'active' : ''}`}
             type="button"
             onClick={() => void toggleRecording()}
-            disabled={isSending}
+            disabled={isSending || isTranscribing}
             aria-label={isRecording ? 'Stop recording' : 'Start recording'}
           >
             {isRecording ? <MicOff size={15} /> : <Mic size={15} />}
@@ -624,10 +870,7 @@ function ChatPage() {
           <button
             className={`voice-button ${voiceEnabled ? 'active' : ''}`}
             type="button"
-            onClick={() => {
-              setVoiceEnabled((enabled) => !enabled)
-              if (voiceEnabled) stopSpeaking()
-            }}
+            onClick={() => void toggleVoice()}
             aria-pressed={voiceEnabled}
           >
             {voiceEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
@@ -637,21 +880,19 @@ function ChatPage() {
             <button
               className="voice-button"
               type="button"
-              onClick={() => {
-                setVoiceMuted((muted) => !muted)
-                if (!voiceMuted) stopSpeaking()
-              }}
+              onClick={toggleMute}
               aria-pressed={voiceMuted}
             >
               {voiceMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
               {voiceMuted ? 'Unmute' : 'Mute'}
             </button>
           )}
-          {isSpeaking && (
+          {(isSpeaking || isPreparingSpeech) && (
             <button className="voice-button" type="button" onClick={stopSpeaking}>
               Stop speaking
             </button>
           )}
+          <span className="voice-status" role="status" aria-live="polite">{voiceStatus}</span>
         </div>
         <form className="chat-composer" onSubmit={handleSubmit}>
           <textarea
@@ -1069,6 +1310,166 @@ function ModulePage() {
         <Sparkles size={22} />
         <h2>Coming into focus</h2>
         <p>JARVIS will grow this module incrementally with local-first tools, visible actions, and approval gates.</p>
+      </div>
+    </div>
+  )
+}
+
+const memoryCategories: MemoryCategory[] = ['fact', 'preference', 'goal', 'project', 'note']
+
+function MemoryPage() {
+  const [memories, setMemories] = useState<MemoryRecord[]>([])
+  const [isLoading, setIsLoading] = useState(true)
+  const [isSaving, setIsSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [category, setCategory] = useState<MemoryCategory>('fact')
+  const [memoryKey, setMemoryKey] = useState('')
+  const [value, setValue] = useState('')
+
+  useEffect(() => {
+    let active = true
+    fetchMemories()
+      .then((items) => {
+        if (active) setMemories(items)
+      })
+      .catch((requestError) => {
+        if (active) setError(getErrorMessage(requestError))
+      })
+      .finally(() => {
+        if (active) setIsLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  function resetForm() {
+    setEditingId(null)
+    setCategory('fact')
+    setMemoryKey('')
+    setValue('')
+  }
+
+  function beginEdit(memory: MemoryRecord) {
+    setEditingId(memory.id)
+    setCategory(memory.category)
+    setMemoryKey(memory.memory_key)
+    setValue(memory.value)
+    setError(null)
+  }
+
+  async function submitMemory(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const payload = {
+      category,
+      memory_key: memoryKey.trim(),
+      value: value.trim(),
+    }
+    if (!payload.memory_key || !payload.value) {
+      setError('Enter both a memory label and its value.')
+      return
+    }
+    setIsSaving(true)
+    setError(null)
+    try {
+      const saved = editingId
+        ? await updateMemory(editingId, payload)
+        : await saveMemory(payload)
+      setMemories((current) => [
+        saved,
+        ...current.filter((memory) => memory.id !== saved.id),
+      ])
+      resetForm()
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function removeMemory(memoryId: string) {
+    try {
+      await deleteMemory(memoryId)
+      setMemories((current) => current.filter(({ id }) => id !== memoryId))
+      if (editingId === memoryId) resetForm()
+      setError(null)
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    }
+  }
+
+  return (
+    <div className="page memory-page">
+      <div className="eyebrow"><span className="eyebrow-line" /> Local knowledge</div>
+      <div className="module-title memory-title">
+        <div className="module-icon"><FolderKanban size={24} /></div>
+        <div>
+          <h1>Personal Memory</h1>
+          <p>Manage the facts, preferences, goals, and projects JARVIS may use in future chats.</p>
+        </div>
+      </div>
+      <div className="memory-grid">
+        <form className="panel memory-editor" onSubmit={(event) => void submitMemory(event)}>
+          <h2>{editingId ? 'Edit memory' : 'Add a memory'}</h2>
+          <label>
+            Category
+            <select value={category} onChange={(event) => setCategory(event.target.value as MemoryCategory)}>
+              {memoryCategories.map((item) => (
+                <option key={item} value={item}>{item[0].toUpperCase() + item.slice(1)}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Label
+            <input value={memoryKey} maxLength={120} onChange={(event) => setMemoryKey(event.target.value)} placeholder="e.g. preferred programming language" />
+          </label>
+          <label>
+            Remembered information
+            <textarea value={value} maxLength={2000} onChange={(event) => setValue(event.target.value)} placeholder="The value JARVIS should remember" rows={4} />
+          </label>
+          {error && <div className="chat-error" role="alert"><AlertCircle size={16} />{error}</div>}
+          <div className="memory-form-actions">
+            <button className="primary-button" type="submit" disabled={isSaving}>
+              <Save size={15} /> {isSaving ? 'Saving...' : editingId ? 'Update memory' : 'Save memory'}
+            </button>
+            {editingId && <button className="secondary-button" type="button" onClick={resetForm}>Cancel</button>}
+          </div>
+          <p className="memory-help">In chat, use “Remember that …” to save a durable detail, or “Forget …” to remove a matching memory.</p>
+        </form>
+
+        <section className="panel memory-library">
+          <div className="panel-heading">
+            <h2>Saved memories</h2>
+            <span className="memory-count">{memories.length}</span>
+          </div>
+          {isLoading ? (
+            <div className="memory-empty">Loading memories...</div>
+          ) : memories.length === 0 ? (
+            <div className="memory-empty">
+              <Sparkles size={20} />
+              <strong>No memories saved yet</strong>
+              <span>JARVIS only stores explicit requests and clear durable details.</span>
+            </div>
+          ) : (
+            <div className="memory-list">
+              {memories.map((memory) => (
+                <article className="memory-card" key={memory.id}>
+                  <div className="memory-card-heading">
+                    <span className={`memory-category ${memory.category}`}>{memory.category}</span>
+                    <div className="memory-actions">
+                      <button type="button" onClick={() => beginEdit(memory)} aria-label={`Edit ${memory.memory_key}`}>Edit</button>
+                      <button type="button" onClick={() => void removeMemory(memory.id)} aria-label={`Delete ${memory.memory_key}`}><Trash2 size={14} /></button>
+                    </div>
+                  </div>
+                  <strong>{memory.memory_key}</strong>
+                  <p>{memory.value}</p>
+                  <small>Updated {formatConversationDate(memory.updated_at)}</small>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   )

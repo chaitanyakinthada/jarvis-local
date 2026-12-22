@@ -3,11 +3,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
 from app import database
+from app import long_term_memory as memory
 from app import main
+from app import voice
 from app.main import app
 
 
@@ -130,6 +133,7 @@ class StreamingApiTests(ConversationApiTests):
     class FakeClient:
         lines = []
         stream_error = None
+        last_payload = None
 
         def __init__(self, *args, **kwargs):
             pass
@@ -141,6 +145,7 @@ class StreamingApiTests(ConversationApiTests):
             return None
 
         def stream(self, *args, **kwargs):
+            type(self).last_payload = kwargs.get("json")
             if self.stream_error is not None:
                 raise self.stream_error
             return StreamingApiTests.FakeResponse(self.lines)
@@ -148,6 +153,7 @@ class StreamingApiTests(ConversationApiTests):
     def setUp(self):
         super().setUp()
         self.FakeClient.stream_error = None
+        self.FakeClient.last_payload = None
         self.original_client = main.httpx.AsyncClient
 
     def tearDown(self):
@@ -224,16 +230,91 @@ class StreamingApiTests(ConversationApiTests):
         self.assertEqual(events[-1], {"type": "error", "detail": "Ollama is unavailable"})
         self.assertEqual(database.get_messages(conversation_id), [])
 
+    def test_memory_crosses_conversations_updates_and_deletes_from_context(self):
+        first_conversation = self.request(
+            "POST",
+            "/api/conversations",
+            json={"title": "First memory chat"},
+        ).json()
+        second_conversation = self.request(
+            "POST",
+            "/api/conversations",
+            json={"title": "New conversation"},
+        ).json()
+        main.httpx.AsyncClient = self.FakeClient
+        self.FakeClient.lines = [
+            json.dumps({"message": {"content": "I will remember that."}, "done": True})
+        ]
+        response = self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "conversation_id": first_conversation["id"],
+                "message": "My favorite language is Rust.",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(database.list_memories()), 1)
+
+        self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "conversation_id": second_conversation["id"],
+                "message": "What is my favorite language?",
+            },
+        )
+        prompt = self.FakeClient.last_payload["messages"][0]["content"]
+        self.assertIn("favorite language: Rust", prompt)
+
+        saved = database.list_memories()[0]
+        self.stream_request(
+            "PUT",
+            f"/api/memories/{saved['id']}",
+            json={
+                "category": "preference",
+                "memory_key": "favorite language",
+                "value": "Python",
+            },
+        )
+        self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "conversation_id": second_conversation["id"],
+                "message": "What is my favorite language?",
+            },
+        )
+        prompt = self.FakeClient.last_payload["messages"][0]["content"]
+        self.assertIn("favorite language: Python", prompt)
+        self.assertNotIn("favorite language: Rust", prompt)
+
+        self.stream_request("DELETE", f"/api/memories/{saved['id']}")
+        self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "conversation_id": second_conversation["id"],
+                "message": "What is my favorite language?",
+            },
+        )
+        prompt = self.FakeClient.last_payload["messages"][0]["content"]
+        self.assertNotIn("favorite language: Python", prompt)
+
 
 class VoiceApiTests(ConversationApiTests):
     def setUp(self):
         super().setUp()
         self.original_transcribe = main.transcribe_audio
         self.original_synthesize = main.synthesize_speech
+        self.original_warmup = main.warmup_speech
+        self.original_transcription_warmup = main.warmup_transcription
 
     def tearDown(self):
         main.transcribe_audio = self.original_transcribe
         main.synthesize_speech = self.original_synthesize
+        main.warmup_speech = self.original_warmup
+        main.warmup_transcription = self.original_transcription_warmup
         super().tearDown()
 
     def test_transcription_endpoint_returns_local_transcript(self):
@@ -281,6 +362,155 @@ class VoiceApiTests(ConversationApiTests):
 
         self.assertEqual(response.status_code, 503)
         self.assertIn("Piper voice model", response.json()["detail"])
+
+    def test_voice_warmup_endpoint_returns_ready(self):
+        main.warmup_speech = lambda: None
+        main.warmup_transcription = lambda: None
+
+        response = self.request("POST", "/api/voice/warmup")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "ready")
+
+    def test_transcription_warmup_endpoint_returns_ready(self):
+        main.warmup_transcription = lambda: None
+
+        response = self.request("POST", "/api/voice/warmup/transcription")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "ready")
+
+    def test_whisper_model_is_reused_between_recordings(self):
+        class FakeSegment:
+            text = " local transcript "
+
+        class FakeModel:
+            def __init__(self):
+                self.calls = []
+
+            def transcribe(self, audio, **kwargs):
+                self.calls.append(kwargs)
+                return iter([FakeSegment()]), None
+
+        model = FakeModel()
+        with (
+            patch.object(voice, "_whisper_model", model),
+            patch.object(voice, "_decode_audio", return_value=[0.0] * 16),
+        ):
+            first = voice.transcribe_audio(b"recording one", ".wav")
+            second = voice.transcribe_audio(b"recording two", ".wav")
+
+        self.assertEqual(first, "local transcript")
+        self.assertEqual(second, "local transcript")
+        self.assertEqual(len(model.calls), 2)
+        self.assertTrue(model.calls[0]["vad_filter"])
+        self.assertEqual(model.calls[0]["beam_size"], 1)
+
+
+class MemoryApiTests(ConversationApiTests):
+    def test_memory_crud_and_contradiction_update(self):
+        created = self.request(
+            "POST",
+            "/api/memories",
+            json={
+                "category": "preference",
+                "memory_key": "favorite language",
+                "value": "Rust",
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        memory_id = created.json()["id"]
+
+        updated = self.request(
+            "PUT",
+            f"/api/memories/{memory_id}",
+            json={
+                "category": "preference",
+                "memory_key": "favorite language",
+                "value": "Python",
+            },
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json()["value"], "Python")
+        self.assertEqual(len(self.request("GET", "/api/memories").json()), 1)
+
+        deleted = self.request("DELETE", f"/api/memories/{memory_id}")
+        self.assertEqual(deleted.status_code, 204)
+        self.assertEqual(self.request("GET", "/api/memories").json(), [])
+
+    def test_duplicate_memory_key_updates_existing_record(self):
+        first = self.request(
+            "POST",
+            "/api/memories",
+            json={"category": "fact", "memory_key": "timezone", "value": "PST"},
+        )
+        second = self.request(
+            "POST",
+            "/api/memories",
+            json={"category": "fact", "memory_key": "Timezone", "value": "EST"},
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(first.json()["id"], second.json()["id"])
+        self.assertEqual(second.json()["value"], "EST")
+        self.assertEqual(len(self.request("GET", "/api/memories").json()), 1)
+
+    def test_explicit_remember_and_forget_commands(self):
+        remembered = memory.capture_explicit_memory(
+            "Remember that my favorite language is Rust."
+        )
+        self.assertIsNotNone(remembered)
+        self.assertEqual(remembered.action, "remembered")
+
+        matching = database.retrieve_memories("What language do I prefer?")
+        self.assertEqual(matching[0]["value"], "Rust")
+
+        forgotten = memory.process_forget_instruction("Forget my favorite language")
+        self.assertIsNotNone(forgotten)
+        self.assertEqual(forgotten.action, "forgotten")
+        self.assertEqual(database.retrieve_memories("What language do I prefer?"), [])
+
+    def test_clear_personal_fact_is_captured_with_source_reference(self):
+        conversation = database.create_conversation("Fact capture")
+        user_message, _ = database.add_exchange(
+            conversation["id"],
+            "My favorite language is Rust.",
+            "Understood.",
+        )
+
+        normalized_key = memory.capture_clear_fact(
+            "My favorite language is Rust.",
+            conversation["id"],
+            user_message["id"],
+        )
+        self.assertIsNotNone(normalized_key)
+        database.link_memory_source(
+            normalized_key,
+            conversation["id"],
+            user_message["id"],
+        )
+        saved = database.find_memory_by_normalized_key(normalized_key)
+        self.assertEqual(saved["value"], "Rust")
+        self.assertEqual(saved["source_conversation_id"], conversation["id"])
+        self.assertEqual(saved["source_message_id"], user_message["id"])
+
+    def test_memory_context_is_injected_into_existing_ollama_prompt(self):
+        self.request(
+            "POST",
+            "/api/memories",
+            json={
+                "category": "preference",
+                "memory_key": "favorite language",
+                "value": "Rust",
+            },
+        )
+        request = main.ChatRequest(message="What is my favorite language?")
+
+        payload = main.ollama_payload(request, stream=True)
+
+        self.assertIn("favorite language: Rust", payload["messages"][0]["content"])
+        self.assertTrue(payload["stream"])
 
 
 if __name__ == "__main__":

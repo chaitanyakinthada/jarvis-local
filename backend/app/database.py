@@ -49,6 +49,26 @@ def init_db() -> None:
                     ON messages(conversation_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_conversations_updated
                     ON conversations(updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL CHECK (
+                        category IN ('fact', 'preference', 'goal', 'project', 'note')
+                    ),
+                    memory_key TEXT NOT NULL,
+                    normalized_key TEXT NOT NULL UNIQUE,
+                    value TEXT NOT NULL,
+                    source_conversation_id TEXT,
+                    source_message_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (source_conversation_id) REFERENCES conversations(id)
+                        ON DELETE SET NULL,
+                    FOREIGN KEY (source_message_id) REFERENCES messages(id)
+                        ON DELETE SET NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_memories_updated
+                    ON memories(updated_at DESC);
                 """
             )
 
@@ -205,3 +225,191 @@ def delete_conversation(conversation_id: str) -> bool:
                 (conversation_id,),
             )
     return cursor.rowcount > 0
+
+
+def list_memories() -> list[dict[str, Any]]:
+    with closing(get_connection()) as connection:
+        rows = connection.execute(
+            """
+            SELECT id, category, memory_key, value, source_conversation_id,
+                   source_message_id, created_at, updated_at
+            FROM memories
+            ORDER BY updated_at DESC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_memory(memory_id: str) -> dict[str, Any] | None:
+    with closing(get_connection()) as connection:
+        row = connection.execute(
+            """
+            SELECT id, category, memory_key, value, source_conversation_id,
+                   source_message_id, created_at, updated_at
+            FROM memories
+            WHERE id = ?
+            """,
+            (memory_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_memory(
+    category: str,
+    memory_key: str,
+    normalized_key: str,
+    value: str,
+    source_conversation_id: str | None = None,
+    source_message_id: str | None = None,
+) -> dict[str, Any]:
+    memory_id = str(uuid4())
+    timestamp = utc_now()
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                """
+                INSERT INTO memories (
+                    id, category, memory_key, normalized_key, value,
+                    source_conversation_id, source_message_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(normalized_key) DO UPDATE SET
+                    category = excluded.category,
+                    memory_key = excluded.memory_key,
+                    value = excluded.value,
+                    source_conversation_id = excluded.source_conversation_id,
+                    source_message_id = excluded.source_message_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    memory_id,
+                    category,
+                    memory_key,
+                    normalized_key,
+                    value,
+                    source_conversation_id,
+                    source_message_id,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            row = connection.execute(
+                "SELECT id FROM memories WHERE normalized_key = ?",
+                (normalized_key,),
+            ).fetchone()
+    result = get_memory(row["id"])
+    if result is None:
+        raise RuntimeError("Memory was saved but could not be retrieved")
+    return result
+
+
+def update_memory(
+    memory_id: str,
+    category: str,
+    memory_key: str,
+    normalized_key: str,
+    value: str,
+) -> dict[str, Any] | None:
+    timestamp = utc_now()
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                """
+                UPDATE memories
+                SET category = ?, memory_key = ?, normalized_key = ?, value = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (category, memory_key, normalized_key, value, timestamp, memory_id),
+            )
+    return get_memory(memory_id)
+
+
+def delete_memory(memory_id: str) -> bool:
+    with closing(get_connection()) as connection:
+        with connection:
+            cursor = connection.execute(
+                "DELETE FROM memories WHERE id = ?",
+                (memory_id,),
+            )
+    return cursor.rowcount > 0
+
+
+def find_memory_by_normalized_key(normalized_key: str) -> dict[str, Any] | None:
+    with closing(get_connection()) as connection:
+        row = connection.execute(
+            "SELECT id FROM memories WHERE normalized_key = ?",
+            (normalized_key,),
+        ).fetchone()
+    return get_memory(row["id"]) if row else None
+
+
+def find_memories_forget_match(query: str) -> dict[str, Any] | None:
+    terms = {term for term in query.casefold().split() if len(term) > 2}
+    if not terms:
+        return None
+
+    memories = list_memories()
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for memory in memories:
+        searchable = f"{memory['memory_key']} {memory['value']}".casefold()
+        score = sum(1 for term in terms if term in searchable)
+        if score:
+            scored.append((score, memory))
+    scored.sort(key=lambda item: (item[0], item[1]["updated_at"]), reverse=True)
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    return scored[0][1]
+
+
+def retrieve_memories(query: str, limit: int = 6) -> list[dict[str, Any]]:
+    import re
+
+    stop_words = {
+        "about", "after", "again", "also", "and", "are", "can", "could",
+        "did", "does", "for", "from", "have", "help", "how", "into", "jarvis",
+        "know", "like", "me", "my", "please", "remember", "should", "tell",
+        "that", "the", "this", "what", "when", "where", "which", "who",
+        "will", "with", "would", "you", "your",
+    }
+    terms = {
+        token for token in re.findall(r"[a-z0-9]+", query.casefold())
+        if len(token) > 2 and token not in stop_words
+    }
+    memories = list_memories()
+    if not memories:
+        return []
+    if not terms:
+        return memories[:limit]
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for memory in memories:
+        key_terms = set(re.findall(r"[a-z0-9]+", memory["memory_key"].casefold()))
+        value_terms = set(re.findall(r"[a-z0-9]+", memory["value"].casefold()))
+        category_terms = set(re.findall(r"[a-z0-9]+", memory["category"].casefold()))
+        score = (
+            3 * len(terms & key_terms)
+            + len(terms & value_terms)
+            + len(terms & category_terms)
+        )
+        if score:
+            scored.append((score, memory))
+    scored.sort(key=lambda item: (item[0], item[1]["updated_at"]), reverse=True)
+    return [memory for _, memory in scored[:limit]]
+
+
+def link_memory_source(
+    normalized_key: str,
+    conversation_id: str,
+    message_id: str,
+) -> None:
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                """
+                UPDATE memories
+                SET source_conversation_id = ?, source_message_id = ?
+                WHERE normalized_key = ?
+                """,
+                (conversation_id, message_id, normalized_key),
+            )

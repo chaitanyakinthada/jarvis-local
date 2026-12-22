@@ -1,6 +1,9 @@
 
 import asyncio
 import json
+import logging
+import sqlite3
+import time
 from collections.abc import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,6 +13,7 @@ from typing import Literal
 import httpx
 from starlette.responses import StreamingResponse
 
+from . import database
 from .database import (
     add_message,
     add_exchange,
@@ -20,7 +24,19 @@ from .database import (
     init_db,
     list_conversations,
 )
-from .voice import synthesize_speech, transcribe_audio
+from .long_term_memory import (
+    capture_clear_fact,
+    capture_explicit_memory,
+    normalize_memory_key,
+    process_forget_instruction,
+    relevant_memory_context,
+)
+from .voice import (
+    synthesize_speech,
+    transcribe_audio,
+    warmup_speech,
+    warmup_transcription,
+)
 
 app = FastAPI(
     title="JARVIS Local AI",
@@ -38,6 +54,7 @@ app.add_middleware(
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_MODEL = "qwen2.5:3b"
+logger = logging.getLogger(__name__)
 
 
 class ConversationMessage(BaseModel):
@@ -65,6 +82,12 @@ class MessageCreateRequest(BaseModel):
 
 class SpeechSynthesisRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4_000)
+
+
+class MemoryWriteRequest(BaseModel):
+    category: Literal["fact", "preference", "goal", "project", "note"]
+    memory_key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=2_000)
 
 
 init_db()
@@ -115,13 +138,67 @@ async def delete_conversation_endpoint(conversation_id: str):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
 
+@app.get("/api/memories")
+async def list_memories_endpoint():
+    return database.list_memories()
+
+
+@app.post("/api/memories", status_code=201)
+async def create_memory_endpoint(request: MemoryWriteRequest):
+    memory_key = request.memory_key.strip()
+    value = request.value.strip()
+    if not memory_key or not value:
+        raise HTTPException(status_code=400, detail="Memory key and value cannot be empty")
+    normalized_key = normalize_memory_key(request.category, memory_key)
+    return database.upsert_memory(
+        request.category,
+        memory_key,
+        normalized_key,
+        value,
+    )
+
+
+@app.put("/api/memories/{memory_id}")
+async def update_memory_endpoint(memory_id: str, request: MemoryWriteRequest):
+    if database.get_memory(memory_id) is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    memory_key = request.memory_key.strip()
+    value = request.value.strip()
+    if not memory_key or not value:
+        raise HTTPException(status_code=400, detail="Memory key and value cannot be empty")
+    try:
+        memory = database.update_memory(
+            memory_id,
+            request.category,
+            memory_key,
+            normalize_memory_key(request.category, memory_key),
+            value,
+        )
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="A memory with this category and key already exists",
+        ) from error
+    if memory is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return memory
+
+
+@app.delete("/api/memories/{memory_id}", status_code=204)
+async def delete_memory_endpoint(memory_id: str):
+    if not database.delete_memory(memory_id):
+        raise HTTPException(status_code=404, detail="Memory not found")
+
+
 @app.post("/api/voice/transcribe")
 async def transcribe_voice(request: Request):
+    started_at = time.perf_counter()
     audio = await request.body()
     if not audio:
         raise HTTPException(status_code=400, detail="Audio recording is empty")
 
     try:
+        logger.info("voice_transcription_started audio_bytes=%d", len(audio))
         transcript = await asyncio.to_thread(
             transcribe_audio,
             audio,
@@ -130,22 +207,71 @@ async def transcribe_voice(request: Request):
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception as error:
+        logger.exception("voice_transcription_failed")
         raise HTTPException(status_code=502, detail=f"Transcription failed: {error}") from error
 
     if not transcript:
+        logger.info(
+            "voice_transcription_empty duration_ms=%.1f",
+            (time.perf_counter() - started_at) * 1000,
+        )
         raise HTTPException(status_code=422, detail="No speech was detected")
+    logger.info(
+        "voice_transcription_request_completed duration_ms=%.1f",
+        (time.perf_counter() - started_at) * 1000,
+    )
     return {"text": transcript, "model": "faster-whisper"}
+
+
+@app.post("/api/voice/warmup")
+async def warmup_voice():
+    started_at = time.perf_counter()
+    try:
+        await asyncio.gather(
+            asyncio.to_thread(warmup_speech),
+            asyncio.to_thread(warmup_transcription),
+        )
+    except Exception as error:
+        logger.exception("voice_warmup_failed")
+        raise HTTPException(status_code=503, detail=f"Voice initialization failed: {error}") from error
+    duration_ms = (time.perf_counter() - started_at) * 1000
+    logger.info("voice_warmup_completed duration_ms=%.1f", duration_ms)
+    return {"status": "ready", "duration_ms": round(duration_ms, 1)}
+
+
+@app.post("/api/voice/warmup/transcription")
+async def warmup_transcription_endpoint():
+    started_at = time.perf_counter()
+    try:
+        await asyncio.to_thread(warmup_transcription)
+    except Exception as error:
+        logger.exception("voice_transcription_warmup_failed")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Transcription initialization failed: {error}",
+        ) from error
+    duration_ms = (time.perf_counter() - started_at) * 1000
+    logger.info("voice_transcription_warmup_completed duration_ms=%.1f", duration_ms)
+    return {"status": "ready", "duration_ms": round(duration_ms, 1)}
 
 
 @app.post("/api/voice/synthesize")
 async def synthesize_voice(request: SpeechSynthesisRequest):
+    started_at = time.perf_counter()
     try:
+        logger.info("voice_synthesis_started chars=%d", len(request.text))
         audio = await asyncio.to_thread(synthesize_speech, request.text.strip())
     except FileNotFoundError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except Exception as error:
+        logger.exception("voice_synthesis_failed")
         raise HTTPException(status_code=502, detail=f"Speech synthesis failed: {error}") from error
 
+    logger.info(
+        "voice_synthesis_request_completed duration_ms=%.1f audio_bytes=%d",
+        (time.perf_counter() - started_at) * 1000,
+        len(audio),
+    )
     return StreamingResponse(
         iter([audio]),
         media_type="audio/wav",
@@ -162,21 +288,19 @@ async def chat(request: ChatRequest):
             detail="Message cannot be empty"
         )
 
+    instruction = capture_explicit_memory(request.message)
+    instruction = instruction or process_forget_instruction(request.message)
     conversation = request.messages or [
         ConversationMessage(role="user", content=request.message)
     ]
+    system_prompt = build_system_prompt(
+        request.message,
+        instruction.result if instruction else "",
+    )
     payload = {
         "model": OLLAMA_MODEL,
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are JARVIS, a helpful personal AI assistant. "
-                    "Be intelligent, precise and conversational. "
-                    "Do not claim to have executed actions unless "
-                    "they have actually been performed."
-                )
-            },
+            {"role": "system", "content": system_prompt},
             *[message.model_dump() for message in conversation],
         ],
         "stream": False
@@ -223,7 +347,33 @@ async def chat(request: ChatRequest):
         )
 
 
-def ollama_payload(request: ChatRequest, stream: bool) -> dict:
+def build_system_prompt(message: str, memory_instruction: str = "") -> str:
+    prompt = (
+        "You are JARVIS, a helpful personal AI assistant. "
+        "Be intelligent, precise and conversational. "
+        "Do not claim to have executed actions unless they have actually been performed."
+    )
+    memory_context = relevant_memory_context(message)
+    if memory_context:
+        prompt += f"\n\n{memory_context}"
+    if memory_instruction:
+        prompt += (
+            "\n\nMemory action result: "
+            f"{memory_instruction} Acknowledge this accurately and briefly."
+        )
+    prompt += (
+        "\n\nMemory policy: Save personal information only when the user explicitly "
+        "asks you to remember it or clearly states a durable fact, preference, goal, "
+        "or project. Do not claim to remember information that was not saved."
+    )
+    return prompt
+
+
+def ollama_payload(
+    request: ChatRequest,
+    stream: bool,
+    memory_instruction: str = "",
+) -> dict:
     conversation = request.messages or [
         ConversationMessage(role="user", content=request.message)
     ]
@@ -232,12 +382,7 @@ def ollama_payload(request: ChatRequest, stream: bool) -> dict:
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "You are JARVIS, a helpful personal AI assistant. "
-                    "Be intelligent, precise and conversational. "
-                    "Do not claim to have executed actions unless "
-                    "they have actually been performed."
-                )
+                "content": build_system_prompt(request.message, memory_instruction)
             },
             *[message.model_dump() for message in conversation],
         ],
@@ -249,14 +394,19 @@ def stream_event(event: dict) -> bytes:
     return f"{json.dumps(event)}\n".encode("utf-8")
 
 
-async def ollama_stream(request: StreamChatRequest) -> AsyncIterator[bytes]:
+async def ollama_stream(
+    request: StreamChatRequest,
+    memory_instruction: str = "",
+) -> AsyncIterator[bytes]:
     assistant_parts: list[str] = []
+    started_at = time.perf_counter()
+    first_token_logged = False
     try:
         async with httpx.AsyncClient(timeout=180) as client:
             async with client.stream(
                 "POST",
                 OLLAMA_URL,
-                json=ollama_payload(request, stream=True),
+                json=ollama_payload(request, stream=True, memory_instruction=memory_instruction),
             ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -276,6 +426,13 @@ async def ollama_stream(request: StreamChatRequest) -> AsyncIterator[bytes]:
 
                     content = chunk.get("message", {}).get("content", "")
                     if isinstance(content, str) and content:
+                        if not first_token_logged:
+                            logger.info(
+                                "chat_first_token model=%s duration_ms=%.1f",
+                                OLLAMA_MODEL,
+                                (time.perf_counter() - started_at) * 1000,
+                            )
+                            first_token_logged = True
                         assistant_parts.append(content)
                         yield stream_event({"type": "token", "content": content})
 
@@ -287,11 +444,23 @@ async def ollama_stream(request: StreamChatRequest) -> AsyncIterator[bytes]:
                             )
                             return
                         try:
-                            add_exchange(
+                            user_message, _ = add_exchange(
                                 request.conversation_id,
                                 request.message.strip(),
                                 assistant_reply,
                             )
+                            if not memory_instruction:
+                                normalized_key = capture_clear_fact(
+                                    request.message,
+                                    request.conversation_id,
+                                    user_message["id"],
+                                )
+                                if normalized_key:
+                                    database.link_memory_source(
+                                        normalized_key,
+                                        request.conversation_id,
+                                        user_message["id"],
+                                    )
                         except KeyError:
                             yield stream_event(
                                 {"type": "error", "detail": "Conversation not found"}
@@ -324,8 +493,13 @@ async def stream_chat(request: StreamChatRequest):
     if get_conversation(request.conversation_id) is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    instruction = capture_explicit_memory(
+        request.message,
+        request.conversation_id,
+    )
+    instruction = instruction or process_forget_instruction(request.message)
     return StreamingResponse(
-        ollama_stream(request),
+        ollama_stream(request, instruction.result if instruction else ""),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
