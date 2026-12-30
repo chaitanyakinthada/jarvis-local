@@ -25,12 +25,17 @@ from .database import (
     list_conversations,
 )
 from .long_term_memory import (
+    MemoryCandidate,
+    MemoryInstruction,
     capture_clear_fact,
     capture_explicit_memory,
     normalize_memory_key,
+    pending_memory_conflict,
+    process_pending_confirmation,
     process_forget_instruction,
     relevant_memory_context,
 )
+from .tools import desktop
 from .voice import (
     synthesize_speech,
     transcribe_audio,
@@ -88,6 +93,8 @@ class MemoryWriteRequest(BaseModel):
     category: Literal["fact", "preference", "goal", "project", "note"]
     memory_key: str = Field(min_length=1, max_length=120)
     value: str = Field(min_length=1, max_length=2_000)
+    importance: int = Field(default=3, ge=1, le=5)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 init_db()
@@ -155,6 +162,8 @@ async def create_memory_endpoint(request: MemoryWriteRequest):
         memory_key,
         normalized_key,
         value,
+        importance=request.importance,
+        confidence=request.confidence,
     )
 
 
@@ -173,6 +182,8 @@ async def update_memory_endpoint(memory_id: str, request: MemoryWriteRequest):
             memory_key,
             normalize_memory_key(request.category, memory_key),
             value,
+            importance=request.importance,
+            confidence=request.confidence,
         )
     except sqlite3.IntegrityError as error:
         raise HTTPException(
@@ -188,6 +199,29 @@ async def update_memory_endpoint(memory_id: str, request: MemoryWriteRequest):
 async def delete_memory_endpoint(memory_id: str):
     if not database.delete_memory(memory_id):
         raise HTTPException(status_code=404, detail="Memory not found")
+
+
+@app.get("/api/desktop/apps")
+async def list_desktop_apps_endpoint():
+    if not desktop.IS_WINDOWS:
+        raise HTTPException(
+            status_code=501,
+            detail="Desktop app launching is only available on Windows.",
+        )
+    return desktop.list_apps()
+
+
+@app.post("/api/desktop/apps/{app_id}/launch")
+async def launch_desktop_app_endpoint(app_id: str):
+    try:
+        return desktop.launch_app(app_id)
+    except desktop.UnknownDesktopAppError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except desktop.DesktopUnavailableError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except OSError as error:
+        logger.exception("desktop_app_launch_failed app_id=%s", app_id)
+        raise HTTPException(status_code=503, detail="Windows could not open this application.") from error
 
 
 @app.post("/api/voice/transcribe")
@@ -364,7 +398,9 @@ def build_system_prompt(message: str, memory_instruction: str = "") -> str:
     prompt += (
         "\n\nMemory policy: Save personal information only when the user explicitly "
         "asks you to remember it or clearly states a durable fact, preference, goal, "
-        "or project. Do not claim to remember information that was not saved."
+        "or project. Do not claim to remember information that was not saved. "
+        "When asked what you remember about the user, summarize only the saved memory "
+        "context provided above; if none is provided, say that no saved memories are available."
     )
     return prompt
 
@@ -397,6 +433,8 @@ def stream_event(event: dict) -> bytes:
 async def ollama_stream(
     request: StreamChatRequest,
     memory_instruction: str = "",
+    pending_change: tuple[dict, MemoryCandidate] | None = None,
+    memory_source_key: str | None = None,
 ) -> AsyncIterator[bytes]:
     assistant_parts: list[str] = []
     started_at = time.perf_counter()
@@ -449,7 +487,23 @@ async def ollama_stream(
                                 request.message.strip(),
                                 assistant_reply,
                             )
-                            if not memory_instruction:
+                            if memory_source_key:
+                                database.link_memory_source(
+                                    memory_source_key,
+                                    request.conversation_id,
+                                    user_message["id"],
+                                )
+                            if pending_change:
+                                existing, candidate = pending_change
+                                database.save_pending_memory_update(
+                                    request.conversation_id,
+                                    existing,
+                                    candidate.category,
+                                    candidate.memory_key,
+                                    candidate.normalized_key,
+                                    candidate.value,
+                                )
+                            elif not memory_instruction:
                                 normalized_key = capture_clear_fact(
                                     request.message,
                                     request.conversation_id,
@@ -498,8 +552,45 @@ async def stream_chat(request: StreamChatRequest):
         request.conversation_id,
     )
     instruction = instruction or process_forget_instruction(request.message)
+    instruction = instruction or process_pending_confirmation(
+        request.message,
+        request.conversation_id,
+    )
+    pending_change = None
+    unresolved_changes = database.list_pending_memory_updates(request.conversation_id)
+    if instruction is None and unresolved_changes:
+        instruction = MemoryInstruction(
+            action="confirmation_pending",
+            result=(
+                f"The user still has a proposed change to '{unresolved_changes[0]['memory_key']}' "
+                "awaiting a clear yes or no. Do not overwrite any memory. Remind the user to confirm "
+                "or reject that specific change first."
+            ),
+        )
+    elif instruction is None:
+        pending_change = pending_memory_conflict(request.message)
+        if pending_change:
+            existing, candidate = pending_change
+            instruction = MemoryInstruction(
+                action="confirmation_required",
+                result=(
+                    f"The saved '{candidate.memory_key}' value is '{existing['value']}', while the "
+                    f"user now stated '{candidate.value}'. Do not change the stored value yet. Ask "
+                    "whether to replace it; only apply the proposed value after a clear yes in this "
+                    "same conversation, or leave it unchanged after a no."
+                ),
+            )
     return StreamingResponse(
-        ollama_stream(request, instruction.result if instruction else ""),
+        ollama_stream(
+            request,
+            instruction.result if instruction else "",
+            pending_change,
+            (
+                instruction.normalized_key
+                if instruction and instruction.action in {"updated", "remembered"}
+                else None
+            ),
+        ),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

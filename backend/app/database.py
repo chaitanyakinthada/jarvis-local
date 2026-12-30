@@ -58,6 +58,12 @@ def init_db() -> None:
                     memory_key TEXT NOT NULL,
                     normalized_key TEXT NOT NULL UNIQUE,
                     value TEXT NOT NULL,
+                    importance INTEGER NOT NULL DEFAULT 3 CHECK (
+                        importance BETWEEN 1 AND 5
+                    ),
+                    confidence REAL NOT NULL DEFAULT 1.0 CHECK (
+                        confidence BETWEEN 0.0 AND 1.0
+                    ),
                     source_conversation_id TEXT,
                     source_message_id TEXT,
                     created_at TEXT NOT NULL,
@@ -69,6 +75,37 @@ def init_db() -> None:
                 );
                 CREATE INDEX IF NOT EXISTS idx_memories_updated
                     ON memories(updated_at DESC);
+                """
+            )
+            memory_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            if "importance" not in memory_columns:
+                connection.execute(
+                    "ALTER TABLE memories ADD COLUMN importance INTEGER NOT NULL DEFAULT 3"
+                )
+            if "confidence" not in memory_columns:
+                connection.execute(
+                    "ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0"
+                )
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS pending_memory_updates (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    memory_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    memory_key TEXT NOT NULL,
+                    normalized_key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (conversation_id, memory_id),
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id)
+                        ON DELETE CASCADE,
+                    FOREIGN KEY (memory_id) REFERENCES memories(id)
+                        ON DELETE CASCADE
+                );
                 """
             )
 
@@ -231,8 +268,8 @@ def list_memories() -> list[dict[str, Any]]:
     with closing(get_connection()) as connection:
         rows = connection.execute(
             """
-            SELECT id, category, memory_key, value, source_conversation_id,
-                   source_message_id, created_at, updated_at
+            SELECT id, category, memory_key, value, importance, confidence,
+                   source_conversation_id, source_message_id, created_at, updated_at
             FROM memories
             ORDER BY updated_at DESC
             """
@@ -244,8 +281,8 @@ def get_memory(memory_id: str) -> dict[str, Any] | None:
     with closing(get_connection()) as connection:
         row = connection.execute(
             """
-            SELECT id, category, memory_key, value, source_conversation_id,
-                   source_message_id, created_at, updated_at
+            SELECT id, category, memory_key, value, importance, confidence,
+                   source_conversation_id, source_message_id, created_at, updated_at
             FROM memories
             WHERE id = ?
             """,
@@ -261,6 +298,8 @@ def upsert_memory(
     value: str,
     source_conversation_id: str | None = None,
     source_message_id: str | None = None,
+    importance: int = 3,
+    confidence: float = 1.0,
 ) -> dict[str, Any]:
     memory_id = str(uuid4())
     timestamp = utc_now()
@@ -269,14 +308,16 @@ def upsert_memory(
             connection.execute(
                 """
                 INSERT INTO memories (
-                    id, category, memory_key, normalized_key, value,
+                    id, category, memory_key, normalized_key, value, importance, confidence,
                     source_conversation_id, source_message_id, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(normalized_key) DO UPDATE SET
                     category = excluded.category,
                     memory_key = excluded.memory_key,
                     value = excluded.value,
+                    importance = excluded.importance,
+                    confidence = excluded.confidence,
                     source_conversation_id = excluded.source_conversation_id,
                     source_message_id = excluded.source_message_id,
                     updated_at = excluded.updated_at
@@ -287,6 +328,8 @@ def upsert_memory(
                     memory_key,
                     normalized_key,
                     value,
+                    importance,
+                    confidence,
                     source_conversation_id,
                     source_message_id,
                     timestamp,
@@ -297,6 +340,10 @@ def upsert_memory(
                 "SELECT id FROM memories WHERE normalized_key = ?",
                 (normalized_key,),
             ).fetchone()
+            connection.execute(
+                "DELETE FROM pending_memory_updates WHERE memory_id = ?",
+                (row["id"],),
+            )
     result = get_memory(row["id"])
     if result is None:
         raise RuntimeError("Memory was saved but could not be retrieved")
@@ -309,6 +356,8 @@ def update_memory(
     memory_key: str,
     normalized_key: str,
     value: str,
+    importance: int = 3,
+    confidence: float = 1.0,
 ) -> dict[str, Any] | None:
     timestamp = utc_now()
     with closing(get_connection()) as connection:
@@ -317,10 +366,23 @@ def update_memory(
                 """
                 UPDATE memories
                 SET category = ?, memory_key = ?, normalized_key = ?, value = ?,
-                    updated_at = ?
+                    importance = ?, confidence = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (category, memory_key, normalized_key, value, timestamp, memory_id),
+                (
+                    category,
+                    memory_key,
+                    normalized_key,
+                    value,
+                    importance,
+                    confidence,
+                    timestamp,
+                    memory_id,
+                ),
+            )
+            connection.execute(
+                "DELETE FROM pending_memory_updates WHERE memory_id = ?",
+                (memory_id,),
             )
     return get_memory(memory_id)
 
@@ -342,6 +404,67 @@ def find_memory_by_normalized_key(normalized_key: str) -> dict[str, Any] | None:
             (normalized_key,),
         ).fetchone()
     return get_memory(row["id"]) if row else None
+
+
+def list_pending_memory_updates(conversation_id: str) -> list[dict[str, Any]]:
+    with closing(get_connection()) as connection:
+        rows = connection.execute(
+            """
+            SELECT id, conversation_id, memory_id, category, memory_key,
+                   normalized_key, value, created_at
+            FROM pending_memory_updates
+            WHERE conversation_id = ?
+            ORDER BY created_at DESC
+            """,
+            (conversation_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def save_pending_memory_update(
+    conversation_id: str,
+    memory: dict[str, Any],
+    category: str,
+    memory_key: str,
+    normalized_key: str,
+    value: str,
+) -> None:
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                """
+                INSERT INTO pending_memory_updates (
+                    id, conversation_id, memory_id, category, memory_key,
+                    normalized_key, value, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id, memory_id) DO UPDATE SET
+                    category = excluded.category,
+                    memory_key = excluded.memory_key,
+                    normalized_key = excluded.normalized_key,
+                    value = excluded.value,
+                    created_at = excluded.created_at
+                """,
+                (
+                    str(uuid4()),
+                    conversation_id,
+                    memory["id"],
+                    category,
+                    memory_key,
+                    normalized_key,
+                    value,
+                    utc_now(),
+                ),
+            )
+
+
+def delete_pending_memory_update(pending_id: str) -> None:
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                "DELETE FROM pending_memory_updates WHERE id = ?",
+                (pending_id,),
+            )
 
 
 def find_memories_forget_match(query: str) -> dict[str, Any] | None:
@@ -380,6 +503,14 @@ def retrieve_memories(query: str, limit: int = 6) -> list[dict[str, Any]]:
     if not memories:
         return []
     if not terms:
+        memories.sort(
+            key=lambda memory: (
+                memory["importance"],
+                memory["confidence"],
+                memory["updated_at"],
+            ),
+            reverse=True,
+        )
         return memories[:limit]
 
     scored: list[tuple[int, dict[str, Any]]] = []
@@ -394,7 +525,15 @@ def retrieve_memories(query: str, limit: int = 6) -> list[dict[str, Any]]:
         )
         if score:
             scored.append((score, memory))
-    scored.sort(key=lambda item: (item[0], item[1]["updated_at"]), reverse=True)
+    scored.sort(
+        key=lambda item: (
+            item[0],
+            item[1]["importance"],
+            item[1]["confidence"],
+            item[1]["updated_at"],
+        ),
+        reverse=True,
+    )
     return [memory for _, memory in scored[:limit]]
 
 

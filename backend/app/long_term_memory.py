@@ -23,6 +23,14 @@ class MemoryInstruction:
     normalized_key: str | None = None
 
 
+@dataclass(frozen=True)
+class MemoryCandidate:
+    category: str
+    memory_key: str
+    normalized_key: str
+    value: str
+
+
 def normalize_memory_key(category: str, memory_key: str) -> str:
     normalized = unicodedata.normalize("NFKC", memory_key).casefold()
     normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
@@ -114,25 +122,118 @@ def capture_explicit_memory(
     )
 
 
+def parse_clear_fact(content: str) -> MemoryCandidate | None:
+    structured = _structured_memory(content.strip())
+    if not structured:
+        return None
+    category, memory_key, value = structured
+    return MemoryCandidate(
+        category=category,
+        memory_key=memory_key,
+        normalized_key=normalize_memory_key(category, memory_key),
+        value=value,
+    )
+
+
+def pending_memory_conflict(
+    content: str,
+) -> tuple[dict[str, str], MemoryCandidate] | None:
+    candidate = parse_clear_fact(content)
+    if candidate is None:
+        return None
+    existing = database.find_memory_by_normalized_key(candidate.normalized_key)
+    if existing is None:
+        return None
+    old_value = re.sub(r"\s+", " ", existing["value"]).strip().casefold()
+    new_value = re.sub(r"\s+", " ", candidate.value).strip().casefold()
+    if old_value == new_value:
+        return None
+    return existing, candidate
+
+
 def capture_clear_fact(
     content: str,
     conversation_id: str,
     message_id: str,
 ) -> str | None:
-    structured = _structured_memory(content.strip())
-    if not structured:
+    candidate = parse_clear_fact(content)
+    if candidate is None:
         return None
-    category, memory_key, value = structured
-    normalized_key = normalize_memory_key(category, memory_key)
+    existing = database.find_memory_by_normalized_key(candidate.normalized_key)
+    if existing is not None:
+        old_value = re.sub(r"\s+", " ", existing["value"]).strip().casefold()
+        new_value = re.sub(r"\s+", " ", candidate.value).strip().casefold()
+        if old_value != new_value:
+            return None
+        return candidate.normalized_key
     database.upsert_memory(
-        category,
-        memory_key,
-        normalized_key,
-        value,
+        candidate.category,
+        candidate.memory_key,
+        candidate.normalized_key,
+        candidate.value,
         source_conversation_id=conversation_id,
         source_message_id=message_id,
+        confidence=0.75,
     )
-    return normalized_key
+    return candidate.normalized_key
+
+
+def process_pending_confirmation(
+    content: str,
+    conversation_id: str,
+) -> MemoryInstruction | None:
+    pending = database.list_pending_memory_updates(conversation_id)
+    if not pending:
+        return None
+
+    answer = re.sub(r"\s+", " ", content.strip().casefold()).strip(" .!?")
+    affirmative = answer in {"yes", "yes update it", "confirm", "replace it", "do that"}
+    negative = answer in {"no", "no keep it", "keep the current one", "don't change it", "do not change it"}
+    if not affirmative and not negative:
+        return None
+    if len(pending) > 1:
+        return MemoryInstruction(
+            action="confirmation_ambiguous",
+            result=(
+                "There are multiple memory changes awaiting confirmation in this chat. "
+                "Do not change any memory; ask which labeled memory the user wants to update."
+            ),
+        )
+
+    change = pending[0]
+    if negative:
+        database.delete_pending_memory_update(change["id"])
+        return MemoryInstruction(
+            action="kept_existing",
+            result=f"Kept the saved value for '{change['memory_key']}' and discarded the proposed change.",
+        )
+
+    current = database.get_memory(change["memory_id"])
+    if current is None:
+        database.delete_pending_memory_update(change["id"])
+        return MemoryInstruction(
+            action="not_found",
+            result="The memory awaiting confirmation no longer exists, so nothing was changed.",
+        )
+    updated = database.update_memory(
+        current["id"],
+        change["category"],
+        change["memory_key"],
+        change["normalized_key"],
+        change["value"],
+        current["importance"],
+        current["confidence"],
+    )
+    if updated is None:
+        return MemoryInstruction(
+            action="not_found",
+            result="The memory awaiting confirmation no longer exists, so nothing was changed.",
+        )
+    return MemoryInstruction(
+        action="updated",
+        result=f"Updated memory '{change['memory_key']}' to '{change['value']}' as you confirmed.",
+        normalized_key=change["normalized_key"],
+    )
 
 
 def process_forget_instruction(content: str) -> MemoryInstruction | None:

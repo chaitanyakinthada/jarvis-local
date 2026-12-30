@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ import httpx
 from app import database
 from app import long_term_memory as memory
 from app import main
+from app.tools import desktop
 from app import voice
 from app.main import app
 
@@ -408,6 +410,15 @@ class VoiceApiTests(ConversationApiTests):
 
 
 class MemoryApiTests(ConversationApiTests):
+    def setUp(self):
+        super().setUp()
+        self.original_client = main.httpx.AsyncClient
+        self.FakeClient = StreamingApiTests.FakeClient
+
+    def tearDown(self):
+        main.httpx.AsyncClient = self.original_client
+        super().tearDown()
+
     def test_memory_crud_and_contradiction_update(self):
         created = self.request(
             "POST",
@@ -420,6 +431,8 @@ class MemoryApiTests(ConversationApiTests):
         )
         self.assertEqual(created.status_code, 201)
         memory_id = created.json()["id"]
+        self.assertEqual(created.json()["importance"], 3)
+        self.assertEqual(created.json()["confidence"], 1.0)
 
         updated = self.request(
             "PUT",
@@ -428,10 +441,14 @@ class MemoryApiTests(ConversationApiTests):
                 "category": "preference",
                 "memory_key": "favorite language",
                 "value": "Python",
+                "importance": 5,
+                "confidence": 0.8,
             },
         )
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json()["value"], "Python")
+        self.assertEqual(updated.json()["importance"], 5)
+        self.assertEqual(updated.json()["confidence"], 0.8)
         self.assertEqual(len(self.request("GET", "/api/memories").json()), 1)
 
         deleted = self.request("DELETE", f"/api/memories/{memory_id}")
@@ -511,6 +528,222 @@ class MemoryApiTests(ConversationApiTests):
 
         self.assertIn("favorite language: Rust", payload["messages"][0]["content"])
         self.assertTrue(payload["stream"])
+
+    def test_broad_memory_question_retrieves_high_importance_items(self):
+        database.upsert_memory(
+            "goal",
+            "career goal",
+            memory.normalize_memory_key("goal", "career goal"),
+            "Become a staff engineer",
+            importance=5,
+            confidence=0.9,
+        )
+        database.upsert_memory(
+            "note",
+            "temporary note",
+            memory.normalize_memory_key("note", "temporary note"),
+            "Buy coffee",
+            importance=1,
+        )
+        request = main.ChatRequest(message="What do you remember about me?")
+
+        payload = main.ollama_payload(request, stream=True)
+        prompt = payload["messages"][0]["content"]
+
+        self.assertLess(
+            prompt.index("career goal: Become a staff engineer"),
+            prompt.index("temporary note: Buy coffee"),
+        )
+        self.assertIn("summarize only the saved memory context", prompt)
+
+    def test_implicit_conflict_waits_for_confirmation_then_updates_source(self):
+        created = self.request(
+            "POST",
+            "/api/memories",
+            json={
+                "category": "preference",
+                "memory_key": "favorite language",
+                "value": "Rust",
+                "importance": 4,
+                "confidence": 0.9,
+            },
+        )
+        conversation = self.request(
+            "POST",
+            "/api/conversations",
+            json={"title": "Confirm memory update"},
+        ).json()
+        self.FakeClient.lines = [
+            json.dumps({"message": {"content": "I won't change that without confirmation."}, "done": True})
+        ]
+        main.httpx.AsyncClient = self.FakeClient
+
+        self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "conversation_id": conversation["id"],
+                "message": "My favorite language is Python.",
+            },
+        )
+        saved = database.get_memory(created.json()["id"])
+        pending = database.list_pending_memory_updates(conversation["id"])
+        self.assertEqual(saved["value"], "Rust")
+        self.assertEqual(saved["importance"], 4)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["value"], "Python")
+        self.assertIn(
+            "Do not change the stored value yet",
+            self.FakeClient.last_payload["messages"][0]["content"],
+        )
+
+        self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={"conversation_id": conversation["id"], "message": "yes"},
+        )
+        updated = database.get_memory(created.json()["id"])
+        self.assertEqual(updated["value"], "Python")
+        self.assertEqual(updated["importance"], 4)
+        self.assertEqual(database.list_pending_memory_updates(conversation["id"]), [])
+        self.assertEqual(updated["source_conversation_id"], conversation["id"])
+        self.assertEqual(updated["source_message_id"], database.get_messages(conversation["id"])[-2]["id"])
+
+    def test_rejecting_implicit_conflict_keeps_existing_value(self):
+        created = self.request(
+            "POST",
+            "/api/memories",
+            json={"category": "fact", "memory_key": "timezone", "value": "PST"},
+        )
+        conversation = self.request(
+            "POST",
+            "/api/conversations",
+            json={"title": "Reject memory update"},
+        ).json()
+        self.FakeClient.lines = [
+            json.dumps({"message": {"content": "I can ask first."}, "done": True})
+        ]
+        main.httpx.AsyncClient = self.FakeClient
+        self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "conversation_id": conversation["id"],
+                "message": "My timezone is EST.",
+            },
+        )
+        self.stream_request(
+            "POST",
+            "/api/chat/stream",
+            json={"conversation_id": conversation["id"], "message": "no"},
+        )
+
+        self.assertEqual(database.get_memory(created.json()["id"])["value"], "PST")
+        self.assertEqual(database.list_pending_memory_updates(conversation["id"]), [])
+
+    def test_explicit_remember_authorizes_replacing_conflicting_value(self):
+        database.upsert_memory(
+            "preference",
+            "favorite language",
+            memory.normalize_memory_key("preference", "favorite language"),
+            "Rust",
+        )
+        instruction = memory.capture_explicit_memory(
+            "Remember that my favorite language is Python."
+        )
+
+        self.assertEqual(instruction.action, "remembered")
+        self.assertEqual(database.list_memories()[0]["value"], "Python")
+
+    def test_memory_schema_migrates_existing_database_additively(self):
+        with tempfile.TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "legacy.db"
+            connection = sqlite3.connect(legacy_path)
+            connection.executescript(
+                """
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
+                    role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE memories (
+                    id TEXT PRIMARY KEY, category TEXT NOT NULL, memory_key TEXT NOT NULL,
+                    normalized_key TEXT NOT NULL UNIQUE, value TEXT NOT NULL,
+                    source_conversation_id TEXT, source_message_id TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                INSERT INTO memories VALUES (
+                    'existing', 'fact', 'timezone', 'fact:timezone', 'PST',
+                    NULL, NULL, 'created', 'updated'
+                );
+                """
+            )
+            connection.close()
+
+            original_path = database.DATABASE_PATH
+            try:
+                database.DATABASE_PATH = legacy_path
+                database.init_db()
+                existing = database.get_memory("existing")
+                connection = database.get_connection()
+                try:
+                    tables = {
+                        row["name"]
+                        for row in connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        ).fetchall()
+                    }
+                finally:
+                    connection.close()
+            finally:
+                database.DATABASE_PATH = original_path
+
+        self.assertEqual(existing["importance"], 3)
+        self.assertEqual(existing["confidence"], 1.0)
+        self.assertIn("pending_memory_updates", tables)
+
+
+class DesktopApiTests(ConversationApiTests):
+    def test_desktop_apps_are_not_exposed_off_windows(self):
+        with patch.object(desktop, "IS_WINDOWS", False):
+            response = self.request("GET", "/api/desktop/apps")
+
+        self.assertEqual(response.status_code, 501)
+
+    def test_launch_rejects_unknown_application_without_spawning_process(self):
+        with (
+            patch.object(desktop, "IS_WINDOWS", True),
+            patch.object(desktop.subprocess, "Popen") as process,
+        ):
+            response = self.request("POST", "/api/desktop/apps/powershell/launch")
+
+        self.assertEqual(response.status_code, 404)
+        process.assert_not_called()
+
+    def test_launches_only_allowlisted_application_without_shell(self):
+        with (
+            patch.object(desktop, "IS_WINDOWS", True),
+            patch.object(desktop.shutil, "which", return_value="C:\\Windows\\System32\\notepad.exe"),
+            patch.object(desktop.subprocess, "Popen") as process,
+        ):
+            response = self.request("POST", "/api/desktop/apps/notepad/launch")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"id": "notepad", "name": "Notepad"})
+        process.assert_called_once_with(
+            ["notepad.exe"],
+            shell=False,
+            close_fds=True,
+        )
+
+    def test_launch_reports_unsupported_platform(self):
+        with patch.object(desktop, "IS_WINDOWS", False):
+            response = self.request("POST", "/api/desktop/apps/notepad/launch")
+
+        self.assertEqual(response.status_code, 503)
 
 
 if __name__ == "__main__":

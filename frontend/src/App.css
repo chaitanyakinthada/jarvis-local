@@ -152,6 +152,21 @@ h1, h2, h3, p { margin: 0; }
 .module-empty { margin-top: 38px; min-height: 250px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: var(--cyan); }
 .module-empty h2 { color: var(--text); font-size: 16px; margin-top: 15px; }
 .module-empty p { max-width: 390px; color: var(--muted); font-size: 12px; line-height: 1.7; margin-top: 8px; }
+.desktop-page { max-width: 1050px; padding-top: 18px; }
+.desktop-title { margin-bottom: 22px; }
+.desktop-safety-note { display: flex; align-items: flex-start; gap: 10px; padding: 13px 15px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.desktop-safety-note svg { flex: 0 0 auto; color: var(--teal); }
+.desktop-app-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-top: 15px; }
+.desktop-app-card { min-width: 0; padding: 17px; }
+.desktop-app-icon { width: 35px; height: 35px; display: grid; place-items: center; color: var(--cyan); border: 1px solid rgba(98,221,255,.16); border-radius: 8px; background: rgba(98,221,255,.07); }
+.desktop-app-card h2 { margin-top: 13px; font-size: 13px; }
+.desktop-app-card p { min-height: 34px; margin-top: 5px; color: var(--subtle); font-size: 10px; line-height: 1.6; }
+.desktop-app-availability { display: block; margin-top: 13px; color: var(--subtle); font: 9px var(--mono); }
+.desktop-app-availability.available { color: var(--teal); }
+.desktop-app-card .primary-button { width: 100%; justify-content: center; margin-top: 13px; }
+.desktop-app-card .primary-button:disabled { opacity: .45; cursor: not-allowed; }
+.desktop-status { margin-top: 12px; color: var(--teal); font-size: 11px; }
+.desktop-empty { min-height: 160px; display: grid; place-items: center; margin-top: 15px; color: var(--muted); font-size: 11px; text-align: center; }
 .memory-page { max-width: 1120px; padding-top: 18px; }
 .memory-title { margin-bottom: 28px; }
 .memory-grid { display: grid; grid-template-columns: minmax(260px, .75fr) minmax(0, 1.25fr); gap: 14px; align-items: start; }

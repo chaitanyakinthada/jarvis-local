@@ -49,13 +49,25 @@ export type MemoryRecord = {
   category: MemoryCategory
   memory_key: string
   value: string
+  importance: number
+  confidence: number
   source_conversation_id: string | null
   source_message_id: string | null
   created_at: string
   updated_at: string
 }
 
-export type MemoryWrite = Pick<MemoryRecord, 'category' | 'memory_key' | 'value'>
+export type MemoryWrite = Pick<
+  MemoryRecord,
+  'category' | 'memory_key' | 'value' | 'importance' | 'confidence'
+>
+
+export type DesktopApp = {
+  id: string
+  name: string
+  description: string
+  available: boolean
+}
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8081'
 
@@ -356,4 +368,15 @@ export async function deleteMemory(memoryId: string): Promise<void> {
       | null
     throw new Error(payload?.detail ?? `Memory deletion failed with status ${response.status}`)
   }
+}
+
+export async function fetchDesktopApps(): Promise<DesktopApp[]> {
+  return requestJson<DesktopApp[]>('/api/desktop/apps')
+}
+
+export async function launchDesktopApp(appId: string): Promise<Pick<DesktopApp, 'id' | 'name'>> {
+  return requestJson<Pick<DesktopApp, 'id' | 'name'>>(
+    `/api/desktop/apps/${encodeURIComponent(appId)}/launch`,
+    { method: 'POST' },
+  )
 }

@@ -42,9 +42,11 @@ import {
   deleteMemory,
   fetchConversationMessages,
   fetchConversations,
+  fetchDesktopApps,
   fetchHealth,
   fetchMemories,
   logVoiceTiming,
+  launchDesktopApp,
   synthesizeSpeech,
   streamChat,
   transcribeAudio,
@@ -54,6 +56,7 @@ import {
   warmVoice,
   type ChatMessage,
   type Conversation,
+  type DesktopApp,
   type HealthResponse,
   type MemoryCategory,
   type MemoryRecord,
@@ -203,6 +206,10 @@ function App() {
             <Route
               path="/memory"
               element={<MemoryPage />}
+            />
+            <Route
+              path="/desktop"
+              element={<DesktopPage />}
             />
             <Route path="*" element={<ModulePage />} />
           </Routes>
@@ -1317,6 +1324,97 @@ function ModulePage() {
 
 const memoryCategories: MemoryCategory[] = ['fact', 'preference', 'goal', 'project', 'note']
 
+function DesktopPage() {
+  const [apps, setApps] = useState<DesktopApp[]>([])
+  const [isLoading, setIsLoading] = useState(true)
+  const [launchingId, setLaunchingId] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [status, setStatus] = useState<string | null>(null)
+
+  useEffect(() => {
+    let active = true
+    fetchDesktopApps()
+      .then((items) => {
+        if (active) setApps(items)
+      })
+      .catch((requestError) => {
+        if (active) setError(getErrorMessage(requestError))
+      })
+      .finally(() => {
+        if (active) setIsLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  async function handleLaunch(app: DesktopApp) {
+    if (!app.available || !window.confirm(`Open ${app.name} on this computer?`)) {
+      return
+    }
+    setLaunchingId(app.id)
+    setError(null)
+    setStatus(null)
+    try {
+      const launched = await launchDesktopApp(app.id)
+      setStatus(`${launched.name} launch requested.`)
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    } finally {
+      setLaunchingId(null)
+    }
+  }
+
+  return (
+    <div className="page desktop-page">
+      <div className="eyebrow"><span className="eyebrow-line" /> Local computer actions</div>
+      <div className="module-title desktop-title">
+        <div className="module-icon"><Cpu size={24} /></div>
+        <div>
+          <h1>Desktop Assistant</h1>
+          <p>Open a small set of approved Windows applications with your confirmation.</p>
+        </div>
+      </div>
+      <div className="desktop-safety-note panel">
+        <ShieldCheck size={18} />
+        <span>
+          JARVIS can only launch the applications listed here after you confirm. It cannot run
+          arbitrary commands or access files from this page.
+        </span>
+      </div>
+      {error && <div className="chat-error" role="alert"><AlertCircle size={16} />{error}</div>}
+      {status && <div className="desktop-status" role="status">{status}</div>}
+      {isLoading ? (
+        <div className="panel desktop-empty">Checking approved Windows applications...</div>
+      ) : apps.length === 0 && !error ? (
+        <div className="panel desktop-empty">No supported applications are available on this system.</div>
+      ) : (
+        <div className="desktop-app-grid">
+          {apps.map((app) => (
+            <article className="panel desktop-app-card" key={app.id}>
+              <span className="desktop-app-icon"><Cpu size={18} /></span>
+              <h2>{app.name}</h2>
+              <p>{app.description}</p>
+              <span className={`desktop-app-availability ${app.available ? 'available' : ''}`}>
+                {app.available ? 'Available' : 'Not found'}
+              </span>
+              <button
+                className="primary-button"
+                type="button"
+                disabled={!app.available || launchingId !== null}
+                onClick={() => void handleLaunch(app)}
+              >
+                {launchingId === app.id ? 'Opening...' : `Open ${app.name}`}
+                <ArrowUpRight size={14} />
+              </button>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function MemoryPage() {
   const [memories, setMemories] = useState<MemoryRecord[]>([])
   const [isLoading, setIsLoading] = useState(true)
@@ -1326,6 +1424,8 @@ function MemoryPage() {
   const [category, setCategory] = useState<MemoryCategory>('fact')
   const [memoryKey, setMemoryKey] = useState('')
   const [value, setValue] = useState('')
+  const [importance, setImportance] = useState(3)
+  const [confidence, setConfidence] = useState(1)
 
   useEffect(() => {
     let active = true
@@ -1349,6 +1449,8 @@ function MemoryPage() {
     setCategory('fact')
     setMemoryKey('')
     setValue('')
+    setImportance(3)
+    setConfidence(1)
   }
 
   function beginEdit(memory: MemoryRecord) {
@@ -1356,6 +1458,8 @@ function MemoryPage() {
     setCategory(memory.category)
     setMemoryKey(memory.memory_key)
     setValue(memory.value)
+    setImportance(memory.importance)
+    setConfidence(memory.confidence)
     setError(null)
   }
 
@@ -1365,6 +1469,8 @@ function MemoryPage() {
       category,
       memory_key: memoryKey.trim(),
       value: value.trim(),
+      importance,
+      confidence,
     }
     if (!payload.memory_key || !payload.value) {
       setError('Enter both a memory label and its value.')
@@ -1428,6 +1534,27 @@ function MemoryPage() {
             Remembered information
             <textarea value={value} maxLength={2000} onChange={(event) => setValue(event.target.value)} placeholder="The value JARVIS should remember" rows={4} />
           </label>
+          <label>
+            Importance (1-5)
+            <input
+              type="number"
+              min={1}
+              max={5}
+              value={importance}
+              onChange={(event) => setImportance(Number(event.target.value))}
+            />
+          </label>
+          <label>
+            Confidence ({Math.round(confidence * 100)}%)
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={confidence}
+              onChange={(event) => setConfidence(Number(event.target.value))}
+            />
+          </label>
           {error && <div className="chat-error" role="alert"><AlertCircle size={16} />{error}</div>}
           <div className="memory-form-actions">
             <button className="primary-button" type="submit" disabled={isSaving}>
@@ -1464,7 +1591,10 @@ function MemoryPage() {
                   </div>
                   <strong>{memory.memory_key}</strong>
                   <p>{memory.value}</p>
-                  <small>Updated {formatConversationDate(memory.updated_at)}</small>
+                  <small>
+                    Importance {memory.importance}/5 · Confidence {Math.round(memory.confidence * 100)}%
+                    {' · '}Updated {formatConversationDate(memory.updated_at)}
+                  </small>
                 </article>
               ))}
             </div>
