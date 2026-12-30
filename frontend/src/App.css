@@ -167,6 +167,38 @@ h1, h2, h3, p { margin: 0; }
 .desktop-app-card .primary-button:disabled { opacity: .45; cursor: not-allowed; }
 .desktop-status { margin-top: 12px; color: var(--teal); font-size: 11px; }
 .desktop-empty { min-height: 160px; display: grid; place-items: center; margin-top: 15px; color: var(--muted); font-size: 11px; text-align: center; }
+.outlook-page { max-width: 1280px; padding-top: 18px; }
+.outlook-title { margin-bottom: 20px; }
+.outlook-privacy { display: flex; align-items: flex-start; gap: 10px; padding: 13px 15px; color: var(--muted); font-size: 10px; line-height: 1.65; }
+.outlook-privacy svg { flex: 0 0 auto; color: var(--teal); }
+.outlook-connect-card { display: grid; gap: 12px; max-width: 660px; margin: 20px auto 0; padding: 24px; }
+.outlook-connect-card h2 { font-size: 15px; }
+.outlook-connect-card p { color: var(--muted); font-size: 11px; line-height: 1.7; }
+.outlook-connect-card > code { color: var(--cyan); overflow-wrap: anywhere; font: 10px var(--mono); }
+.outlook-connect-card .primary-button { justify-self: start; margin-top: 4px; }
+.outlook-connected { display: grid; gap: 12px; margin-top: 14px; }
+.outlook-account-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; }
+.outlook-account-bar > span { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 10px; }
+.outlook-mail-layout { display: grid; grid-template-columns: minmax(270px, .75fr) minmax(0, 1.25fr); gap: 12px; min-height: 480px; }
+.outlook-message-list, .outlook-message-reader { min-width: 0; overflow: hidden; }
+.outlook-list-heading { display: grid; gap: 10px; padding: 15px; border-bottom: 1px solid var(--panel-border); }
+.outlook-list-heading h2, .outlook-reader-heading h2 { font-size: 13px; overflow-wrap: anywhere; }
+.outlook-list-heading input { width: 100%; padding: 8px 10px; color: var(--text); border: 1px solid var(--panel-border); border-radius: 6px; outline: 0; background: rgba(5,11,19,.72); font: 10px var(--sans); }
+.outlook-list-heading input:focus { border-color: rgba(98,221,255,.4); }
+.outlook-message-items { max-height: 620px; overflow-y: auto; }
+.outlook-message-item { display: grid; width: 100%; gap: 5px; padding: 12px 14px; color: var(--muted); text-align: left; border: 0; border-bottom: 1px solid var(--panel-border); background: transparent; cursor: pointer; }
+.outlook-message-item:hover, .outlook-message-item.selected { background: rgba(98,221,255,.06); }
+.outlook-message-item.unread .outlook-message-meta strong, .outlook-message-item.unread .outlook-subject { color: var(--text); font-weight: 700; }
+.outlook-message-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.outlook-message-meta strong, .outlook-message-meta time { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; }
+.outlook-message-meta time { flex: 0 0 auto; color: var(--subtle); font: 8px var(--mono); }
+.outlook-subject, .outlook-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.outlook-preview { color: var(--subtle); font-size: 9px; }
+.outlook-message-reader { padding: 18px; }
+.outlook-reader-heading { display: grid; justify-items: start; gap: 7px; padding-bottom: 15px; border-bottom: 1px solid var(--panel-border); }
+.outlook-reader-heading > span, .outlook-reader-heading > time { color: var(--subtle); font-size: 9px; overflow-wrap: anywhere; }
+.outlook-message-body { max-height: 550px; margin: 16px 0 0; overflow: auto; color: var(--muted); font: 11px/1.7 var(--sans); white-space: pre-wrap; overflow-wrap: anywhere; }
+.outlook-empty { min-height: 170px; display: grid; place-items: center; padding: 16px; color: var(--subtle); font-size: 10px; text-align: center; }
 .memory-page { max-width: 1120px; padding-top: 18px; }
 .memory-title { margin-bottom: 28px; }
 .memory-grid { display: grid; grid-template-columns: minmax(260px, .75fr) minmax(0, 1.25fr); gap: 14px; align-items: start; }
@@ -305,6 +337,9 @@ h1, h2, h3, p { margin: 0; }
   .chat-layout { grid-template-columns: 175px minmax(0, 1fr); }
   .chat-shell { min-height: calc(100vh - 205px); }
   .memory-grid { grid-template-columns: 1fr; }
+  .outlook-mail-layout { grid-template-columns: 1fr; }
+  .outlook-message-items { max-height: 340px; }
+  .outlook-message-reader { min-height: 240px; }
 }
 @media (max-width: 480px) {
   .breadcrumb-muted, .breadcrumb svg { display: none; }
@@ -314,6 +349,8 @@ h1, h2, h3, p { margin: 0; }
   .updated-label { display: none; }
   .section-heading { align-items: flex-start; }
   .chat-header h1 { font-size: 27px; }
+  .outlook-title h1 { font-size: 26px; }
+  .outlook-account-bar { align-items: flex-start; flex-direction: column; }
   .chat-layout { grid-template-columns: 1fr; }
   .conversation-sidebar { max-height: 180px; overflow-y: auto; }
   .conversation-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }

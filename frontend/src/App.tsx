@@ -14,6 +14,7 @@ import {
   FolderKanban,
   Gauge,
   LayoutDashboard,
+  Mail,
   Menu,
   Mic,
   MicOff,
@@ -39,12 +40,17 @@ import { NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'rea
 import {
   createConversation,
   deleteConversation,
+  connectOutlook,
+  disconnectOutlook,
   deleteMemory,
   fetchConversationMessages,
   fetchConversations,
   fetchDesktopApps,
   fetchHealth,
   fetchMemories,
+  fetchOutlookMessage,
+  fetchOutlookMessages,
+  fetchOutlookStatus,
   logVoiceTiming,
   launchDesktopApp,
   synthesizeSpeech,
@@ -60,6 +66,8 @@ import {
   type HealthResponse,
   type MemoryCategory,
   type MemoryRecord,
+  type OutlookMessage,
+  type OutlookStatus,
 } from './api'
 import './App.css'
 
@@ -72,6 +80,7 @@ const navigation = [
   { label: 'DevOps / SRE', path: '/devops', icon: Network },
   { label: 'Research', path: '/research', icon: FileSearch },
   { label: 'Desktop Assistant', path: '/desktop', icon: Cpu },
+  { label: 'Outlook Inbox', path: '/inbox', icon: Mail },
   { label: 'Memory', path: '/memory', icon: FolderKanban },
   { label: 'Automation', path: '/automation', icon: Activity },
 ]
@@ -210,6 +219,10 @@ function App() {
             <Route
               path="/desktop"
               element={<DesktopPage />}
+            />
+            <Route
+              path="/inbox"
+              element={<OutlookInboxPage />}
             />
             <Route path="*" element={<ModulePage />} />
           </Routes>
@@ -1323,6 +1336,237 @@ function ModulePage() {
 }
 
 const memoryCategories: MemoryCategory[] = ['fact', 'preference', 'goal', 'project', 'note']
+
+function OutlookInboxPage() {
+  const [status, setStatus] = useState<OutlookStatus | null>(null)
+  const [messages, setMessages] = useState<OutlookMessage[]>([])
+  const [selectedMessage, setSelectedMessage] = useState<OutlookMessage | null>(null)
+  const [search, setSearch] = useState('')
+  const [isLoading, setIsLoading] = useState(true)
+  const [isConnecting, setIsConnecting] = useState(false)
+  const [isDisconnecting, setIsDisconnecting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const selectedMessageIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    let active = true
+    fetchOutlookStatus()
+      .then((result) => {
+        if (active) {
+          setStatus(result)
+          setIsLoading(result.connected)
+        }
+      })
+      .catch((requestError) => {
+        if (active) {
+          setError(getErrorMessage(requestError))
+          setIsLoading(false)
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!status?.connected) {
+      return
+    }
+    let active = true
+    fetchOutlookMessages(search)
+      .then((items) => {
+        if (active) {
+          setMessages(items)
+          setSelectedMessage(null)
+          setError(null)
+        }
+      })
+      .catch((requestError) => {
+        if (active) setError(getErrorMessage(requestError))
+      })
+      .finally(() => {
+        if (active) setIsLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [search, status?.connected])
+
+  async function connectAccount() {
+    setIsConnecting(true)
+    setError(null)
+    try {
+      const result = await connectOutlook()
+      setStatus(result)
+      setIsLoading(true)
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    } finally {
+      setIsConnecting(false)
+    }
+  }
+
+  async function openMessage(message: OutlookMessage) {
+    selectedMessageIdRef.current = message.id
+    setSelectedMessage(message)
+    if (message.body !== undefined) return
+    setError(null)
+    try {
+      const details = await fetchOutlookMessage(message.id)
+      if (selectedMessageIdRef.current === message.id) {
+        setSelectedMessage(details)
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    }
+  }
+
+  async function disconnectAccount() {
+    if (!window.confirm('Disconnect JARVIS from the Outlook profile? This will not sign out of or close Outlook.')) {
+      return
+    }
+    setIsDisconnecting(true)
+    setError(null)
+    try {
+      await disconnectOutlook()
+      setStatus({
+        configured: true,
+        connected: false,
+        status: 'disconnected',
+        account: null,
+        error: null,
+      })
+      setMessages([])
+      setSelectedMessage(null)
+      selectedMessageIdRef.current = null
+    } catch (requestError) {
+      setError(getErrorMessage(requestError))
+    } finally {
+      setIsDisconnecting(false)
+    }
+  }
+
+  return (
+    <div className="page outlook-page">
+      <div className="eyebrow"><span className="eyebrow-line" /> Local classic Outlook profile</div>
+      <div className="module-title outlook-title">
+        <div className="module-icon"><Mail size={24} /></div>
+        <div>
+          <h1>Outlook Inbox</h1>
+          <p>Read your inbox through the classic Outlook profile already configured on this computer.</p>
+        </div>
+      </div>
+      <div className="outlook-privacy panel">
+        <ShieldCheck size={18} />
+        <span>
+          JARVIS reads the default Inbox through Outlook’s local interface. It does not send,
+          change, or delete mail, and message content is not sent to Ollama unless you include it
+          in a chat.
+        </span>
+      </div>
+      {error && <div className="chat-error" role="alert"><AlertCircle size={16} />{error}</div>}
+      {isLoading && !status ? (
+        <div className="panel outlook-connect-card">Checking Outlook connection...</div>
+      ) : !status?.configured ? (
+        <div className="panel outlook-connect-card">
+          <h2>Classic Outlook is not available</h2>
+          <p>
+            JARVIS needs classic Outlook for Windows and the backend dependencies installed.
+            Open classic Outlook once and confirm your mailbox is available, then restart JARVIS.
+          </p>
+        </div>
+      ) : !status.connected ? (
+        <div className="panel outlook-connect-card">
+          <h2>Use your classic Outlook profile</h2>
+          <p>
+            JARVIS will access the default Outlook Inbox on this computer. Outlook remains
+            responsible for your account sign-in and security prompts.
+          </p>
+          <button className="primary-button" type="button" onClick={() => void connectAccount()} disabled={isConnecting}>
+            {isConnecting ? 'Opening Outlook profile...' : 'Use Outlook profile'}
+            <ArrowUpRight size={14} />
+          </button>
+        </div>
+      ) : (
+        <div className="outlook-connected">
+          <div className="outlook-account-bar panel">
+            <span><span className="mini-dot online" /> Connected to classic Outlook</span>
+            <button className="secondary-button" type="button" onClick={() => void disconnectAccount()} disabled={isDisconnecting}>
+              {isDisconnecting ? 'Disconnecting...' : 'Disconnect'}
+            </button>
+          </div>
+          <div className="outlook-mail-layout">
+            <section className="panel outlook-message-list" aria-label="Inbox messages">
+              <div className="outlook-list-heading">
+                <h2>Inbox</h2>
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(event) => {
+                    setIsLoading(true)
+                    setSearch(event.target.value)
+                  }}
+                  placeholder="Search loaded messages"
+                  aria-label="Search inbox"
+                />
+              </div>
+              {isLoading ? (
+                <div className="outlook-empty">Loading inbox...</div>
+              ) : messages.length === 0 ? (
+                <div className="outlook-empty">No inbox messages match this search.</div>
+              ) : (
+                <div className="outlook-message-items">
+                  {messages.map((message) => (
+                    <button
+                      className={`outlook-message-item ${!message.is_read ? 'unread' : ''} ${selectedMessage?.id === message.id ? 'selected' : ''}`}
+                      key={message.id}
+                      type="button"
+                      onClick={() => void openMessage(message)}
+                    >
+                      <span className="outlook-message-meta">
+                        <strong>{message.sender}</strong>
+                        <time>{formatEmailDate(message.received_at)}</time>
+                      </span>
+                      <strong className="outlook-subject">{message.subject}</strong>
+                      <span className="outlook-preview">{message.preview}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+            <section className="panel outlook-message-reader" aria-label="Selected message">
+              {!selectedMessage ? (
+                <div className="outlook-empty">Select an email to read it here.</div>
+              ) : (
+                <>
+                  <div className="outlook-reader-heading">
+                    <h2>{selectedMessage.subject}</h2>
+                    <span>{selectedMessage.sender} {selectedMessage.sender_address && `<${selectedMessage.sender_address}>`}</span>
+                    <time>{formatEmailDate(selectedMessage.received_at, true)}</time>
+                  </div>
+                  {selectedMessage.body === undefined ? (
+                    <div className="outlook-empty">Loading message...</div>
+                  ) : (
+                    <pre className="outlook-message-body">{selectedMessage.body}</pre>
+                  )}
+                </>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function formatEmailDate(timestamp: string, includeTime = false) {
+  if (!timestamp) return ''
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(includeTime ? { year: 'numeric', hour: 'numeric', minute: '2-digit' } : {}),
+  }).format(new Date(timestamp))
+}
 
 function DesktopPage() {
   const [apps, setApps] = useState<DesktopApp[]>([])

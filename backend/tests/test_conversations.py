@@ -1,16 +1,18 @@
 import asyncio
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 
 from app import database
 from app import long_term_memory as memory
 from app import main
+from app.services import outlook as outlook_module
 from app.tools import desktop
 from app import voice
 from app.main import app
@@ -744,6 +746,161 @@ class DesktopApiTests(ConversationApiTests):
             response = self.request("POST", "/api/desktop/apps/notepad/launch")
 
         self.assertEqual(response.status_code, 503)
+
+
+class OutlookServiceTests(unittest.TestCase):
+    class FakeMailItem:
+        Class = 43
+
+        def __init__(self, entry_id, subject, body, unread=False):
+            self.EntryID = entry_id
+            self.Subject = subject
+            self.Body = body
+            self.SenderName = "Professor"
+            self.SenderEmailAddress = "professor@example.edu"
+            self.ReceivedTime = "2026-12-29T10:00:00"
+            self.UnRead = unread
+            self.Parent = type("InboxParent", (), {"EntryID": "inbox-entry"})()
+
+    class FakeItems:
+        def __init__(self, items):
+            self.items = items
+            self.sort_arguments = []
+
+        @property
+        def Count(self):
+            return len(self.items)
+
+        def Sort(self, field, descending):
+            self.sort_arguments.append((field, descending))
+
+        def Item(self, index):
+            return self.items[index - 1]
+
+    class FakeNamespace:
+        CurrentUser = type("CurrentUser", (), {"Name": "University Outlook"})()
+
+        def __init__(self):
+            self.inbox_items = OutlookServiceTests.FakeItems([
+                OutlookServiceTests.FakeMailItem(
+                    "inbox-message-1",
+                    "Exam update",
+                    "Final is Friday.",
+                    unread=True,
+                ),
+                OutlookServiceTests.FakeMailItem(
+                    "inbox-message-2",
+                    "Department news",
+                    "Welcome to the semester.",
+                ),
+            ])
+            self.inbox = type(
+                "Inbox",
+                (),
+                {
+                    "EntryID": "inbox-entry",
+                    "StoreID": "mailbox-store",
+                    "Items": self.inbox_items,
+                },
+            )()
+            self.requested_folder = None
+            self.requested_item = None
+
+        def GetDefaultFolder(self, folder_type):
+            self.requested_folder = folder_type
+            return self.inbox
+
+        def GetItemFromID(self, entry_id, store_id):
+            self.requested_item = (entry_id, store_id)
+            return next(item for item in self.inbox_items.items if item.EntryID == entry_id)
+
+    def test_connect_uses_current_classic_outlook_profile(self):
+        service = outlook_module.OutlookService()
+        namespace = self.FakeNamespace()
+
+        with (
+            patch.object(outlook_module, "is_classic_outlook_available", return_value=True),
+            patch.object(
+                outlook_module,
+                "_with_outlook_namespace",
+                side_effect=lambda callback: callback(namespace),
+            ),
+        ):
+            status = asyncio.run(service.connect())
+
+        self.assertTrue(status["connected"])
+        self.assertEqual(status["status"], "connected")
+        self.assertEqual(namespace.CurrentUser.Name, "University Outlook")
+
+    def test_inbox_and_message_body_are_read_only_and_limited_to_loaded_inbox(self):
+        service = outlook_module.OutlookService()
+        service._connected = True
+        namespace = self.FakeNamespace()
+        run_with_namespace = lambda callback: callback(namespace)
+
+        with patch.object(
+            outlook_module,
+            "_with_outlook_namespace",
+            side_effect=run_with_namespace,
+        ):
+            messages = asyncio.run(service.list_messages(search="exam", top=30))
+            detail = asyncio.run(service.get_message("inbox-message-1"))
+            with self.assertRaises(outlook_module.OutlookMessageNotFoundError):
+                asyncio.run(service.get_message("not-listed"))
+
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["subject"], "Exam update")
+        self.assertTrue(messages[0]["is_read"] is False)
+        self.assertEqual(detail["body"], "Final is Friday.")
+        self.assertEqual(namespace.requested_folder, outlook_module.OUTLOOK_INBOX_FOLDER)
+        self.assertEqual(namespace.inbox_items.sort_arguments, [("[ReceivedTime]", True)])
+        self.assertEqual(namespace.requested_item, ("inbox-message-1", "mailbox-store"))
+        self.assertTrue(all(not hasattr(item, "Send") for item in namespace.inbox_items.items))
+
+    def test_html_body_parser_excludes_script_and_style_content(self):
+        body = outlook_module._body_as_text(
+            "<html><head>hidden head</head><body><p>Visible</p>"
+            "<script>hidden script</script><style>hidden style</style></body></html>"
+        )
+
+        self.assertIn("Visible", body)
+        self.assertNotIn("hidden", body)
+
+    def test_routes_report_missing_classic_outlook_and_require_explicit_connection(self):
+        with (
+            patch.object(outlook_module, "is_classic_outlook_available", return_value=False),
+            patch.object(outlook_module.outlook_service, "_connected", False),
+        ):
+            status = self.request("GET", "/api/outlook/status")
+            messages = self.request("GET", "/api/outlook/messages")
+            connect = self.request("POST", "/api/outlook/connect")
+
+        self.assertEqual(status.status_code, 200)
+        self.assertFalse(status.json()["configured"])
+        self.assertEqual(messages.status_code, 409)
+        self.assertEqual(connect.status_code, 503)
+        self.assertIn("Classic Outlook", connect.json()["detail"])
+
+    def request(self, method, path, **kwargs):
+        async def make_request():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+            ) as client:
+                return await client.request(method, path, **kwargs)
+
+        return asyncio.run(make_request())
+
+    def test_disconnect_clears_local_session_and_known_message_ids(self):
+        service = outlook_module.OutlookService()
+        service._connected = True
+        service._known_message_ids = {"inbox-message-1"}
+
+        asyncio.run(service.disconnect())
+
+        self.assertFalse(service._connected)
+        self.assertEqual(service._known_message_ids, set())
 
 
 if __name__ == "__main__":

@@ -69,6 +69,25 @@ export type DesktopApp = {
   available: boolean
 }
 
+export type OutlookStatus = {
+  configured: boolean
+  connected: boolean
+  status: 'disconnected' | 'connected'
+  account: string | null
+  error: string | null
+}
+
+export type OutlookMessage = {
+  id: string
+  subject: string
+  sender: string
+  sender_address: string
+  received_at: string
+  preview: string
+  is_read: boolean
+  body?: string
+}
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8081'
 
 export function logVoiceTiming(label: string, durationMs: number) {
@@ -378,5 +397,31 @@ export async function launchDesktopApp(appId: string): Promise<Pick<DesktopApp, 
   return requestJson<Pick<DesktopApp, 'id' | 'name'>>(
     `/api/desktop/apps/${encodeURIComponent(appId)}/launch`,
     { method: 'POST' },
+  )
+}
+
+export async function fetchOutlookStatus(): Promise<OutlookStatus> {
+  return requestJson<OutlookStatus>('/api/outlook/status')
+}
+
+export async function connectOutlook(): Promise<OutlookStatus> {
+  return requestJson<OutlookStatus>('/api/outlook/connect', { method: 'POST' })
+}
+
+export async function disconnectOutlook(): Promise<void> {
+  await requestJson<{ status: string }>('/api/outlook/connect', { method: 'DELETE' })
+}
+
+export async function fetchOutlookMessages(
+  search = '',
+  top = 30,
+): Promise<OutlookMessage[]> {
+  const query = new URLSearchParams({ search, top: String(top) })
+  return requestJson<OutlookMessage[]>(`/api/outlook/messages?${query}`)
+}
+
+export async function fetchOutlookMessage(messageId: string): Promise<OutlookMessage> {
+  return requestJson<OutlookMessage>(
+    `/api/outlook/messages/${encodeURIComponent(messageId)}`,
   )
 }

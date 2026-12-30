@@ -6,11 +6,12 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Literal
 import httpx
+from dotenv import load_dotenv
 from starlette.responses import StreamingResponse
 
 from . import database
@@ -34,6 +35,13 @@ from .long_term_memory import (
     process_pending_confirmation,
     process_forget_instruction,
     relevant_memory_context,
+)
+from .services.outlook import (
+    OutlookConfigurationError,
+    OutlookMessageNotFoundError,
+    OutlookNotConnectedError,
+    OutlookProfileError,
+    outlook_service,
 )
 from .tools import desktop
 from .voice import (
@@ -60,6 +68,8 @@ app.add_middleware(
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_MODEL = "qwen2.5:3b"
 logger = logging.getLogger(__name__)
+
+load_dotenv()
 
 
 class ConversationMessage(BaseModel):
@@ -222,6 +232,67 @@ async def launch_desktop_app_endpoint(app_id: str):
     except OSError as error:
         logger.exception("desktop_app_launch_failed app_id=%s", app_id)
         raise HTTPException(status_code=503, detail="Windows could not open this application.") from error
+
+
+@app.get("/api/outlook/status")
+async def outlook_status_endpoint():
+    try:
+        return await outlook_service.status()
+    except OutlookConfigurationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.post("/api/outlook/connect")
+async def outlook_connect_endpoint():
+    try:
+        return await outlook_service.connect()
+    except OutlookConfigurationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except OutlookProfileError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get("/api/outlook/connect/status")
+async def outlook_connect_status_endpoint():
+    try:
+        return await outlook_service.status()
+    except OutlookConfigurationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.delete("/api/outlook/connect")
+async def outlook_disconnect_endpoint():
+    await outlook_service.disconnect()
+    return {"status": "disconnected"}
+
+
+@app.get("/api/outlook/messages")
+async def outlook_messages_endpoint(
+    search: str = Query(default="", max_length=120),
+    top: int = Query(default=30, ge=1, le=50),
+):
+    try:
+        return await outlook_service.list_messages(search=search, top=top)
+    except OutlookConfigurationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except OutlookNotConnectedError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OutlookProfileError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get("/api/outlook/messages/{message_id}")
+async def outlook_message_endpoint(message_id: str):
+    try:
+        return await outlook_service.get_message(message_id)
+    except OutlookConfigurationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except OutlookNotConnectedError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OutlookMessageNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except OutlookProfileError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 @app.post("/api/voice/transcribe")
